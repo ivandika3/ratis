@@ -518,7 +518,7 @@ public class TestReadIndex {
 
     ReadIndexReplyProto successReply(long index) {
       return ServerProtoUtils.toReadIndexReplyProto(memberId.getPeerId(),
-          RaftGroupMemberId.valueOf(leaderId, memberId.getGroupId()), true, index);
+          RaftGroupMemberId.valueOf(leaderId, memberId.getGroupId()), true, index, null);
     }
   }
 }
