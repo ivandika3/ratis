@@ -160,7 +160,7 @@ public class TestClientHistory {
     final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
     history.record(0, "client", Operation.INCREMENT, "s0", () -> CompletableFuture.completedFuture(reply("1"))).join();
     final String json = save(history);
-    assertTrue(json.contains("\"version\":2"), json);
+    assertTrue(json.contains("\"version\":1"), json);
     assertTrue(json.contains("\"input\":null"), json);
     assertTrue(json.contains("\"output\":1"), json);
   }

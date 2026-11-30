@@ -120,7 +120,7 @@ public final class LinearizabilityChecker {
     try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
       final JsonObject result = JsonParser.parseReader(reader).getAsJsonObject();
       if (!result.get("version").getAsJsonPrimitive().isNumber()
-          || result.get("version").getAsBigDecimal().intValueExact() != 2
+          || result.get("version").getAsBigDecimal().intValueExact() != 1
           || !"porcupine/v1.3.1".equals(result.get("checker").getAsString())
           || !expected.equals(result.get("result").getAsString()) || result.has("error")) {
         throw new IllegalArgumentException("Unexpected result version, checker, model or verdict");

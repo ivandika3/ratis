@@ -204,7 +204,7 @@ public final class ClientHistory<I, O> {
   public Path write(Path directory) throws IOException {
     final String json;
     synchronized (this) {
-      final StringBuilder b = new StringBuilder("{\"version\":2,\"model\":").append(quote(model))
+      final StringBuilder b = new StringBuilder("{\"version\":1,\"model\":").append(quote(model))
           .append(",\"initial\":").append(initial).append(",\"metadata\":{");
       boolean comma = false;
       for (Map.Entry<String, String> entry : metadata.entrySet()) {

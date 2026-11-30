@@ -96,7 +96,7 @@ func TestCounterHistories(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := History{Version: 2, Model: "counter", Initial: json.RawMessage("0"), Operations: tt.operations}
+			h := History{Version: 1, Model: "counter", Initial: json.RawMessage("0"), Operations: tt.operations}
 			model, operations, err := h.normalize()
 			if err != nil {
 				t.Fatal(err)
@@ -111,17 +111,17 @@ func TestCounterHistories(t *testing.T) {
 
 func TestInvalidHistories(t *testing.T) {
 	tests := []string{
-		`{"version":2,"model":"counter","initial":5,"operations":[{"id":1,"function":"query","input":null,"call":1,"return":2,"outcome":"ok","output":5}]}`,
+		`{"version":1,"model":"counter","initial":5,"operations":[{"id":1,"function":"query","input":null,"call":1,"return":2,"outcome":"ok","output":5}]}`,
 		`{}`,
-		`{"version":2,"model":"counter","initial":0,"operations":[]}`,
-		`{"version":2,"model":"counter","initial":0,"operations":[]}`,
-		`{"version":2,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":1,"return":2,"outcome":"ok"}]}`,
-		`{"version":2,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":2,"return":1,"outcome":"ok","output":0}]}`,
-		`{"version":2,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":1,"outcome":"ok","output":0}]}`,
-		`{"version":2,"model":"counter","initial":0,"operations":[{"id":1,"function":"typo","call":1,"return":2,"outcome":"ok","output":0}]}`,
-		`{"version":2,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":1,"return":2,"outcome":"typo"}]}`,
-		`{"version":2,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":1,"return":2,"outcome":"unknown","output":0}]}`,
-		`{"version":2,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":1,"return":2,"outcome":"ok","output":0},{"id":1,"function":"query","input":null,"call":3,"return":4,"outcome":"ok","output":0}]}`,
+		`{"version":1,"model":"counter","initial":0,"operations":[]}`,
+		`{"version":1,"model":"counter","initial":0,"operations":[]}`,
+		`{"version":1,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":1,"return":2,"outcome":"ok"}]}`,
+		`{"version":1,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":2,"return":1,"outcome":"ok","output":0}]}`,
+		`{"version":1,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":1,"outcome":"ok","output":0}]}`,
+		`{"version":1,"model":"counter","initial":0,"operations":[{"id":1,"function":"typo","call":1,"return":2,"outcome":"ok","output":0}]}`,
+		`{"version":1,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":1,"return":2,"outcome":"typo"}]}`,
+		`{"version":1,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":1,"return":2,"outcome":"unknown","output":0}]}`,
+		`{"version":1,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":1,"return":2,"outcome":"ok","output":0},{"id":1,"function":"query","input":null,"call":3,"return":4,"outcome":"ok","output":0}]}`,
 	}
 	for _, input := range tests {
 		t.Run(input, func(t *testing.T) {
@@ -139,7 +139,7 @@ func TestInvalidHistories(t *testing.T) {
 func TestCommandReportsAndReplay(t *testing.T) {
 	dir := t.TempDir()
 	history := filepath.Join(dir, "input.json")
-	input := `{"version":2,"model":"counter","initial":0,"operations":[{"id":1,"function":"increment","input":null,"call":1,"return":2,"outcome":"ok","output":1},{"id":2,"function":"query","input":null,"call":3,"return":4,"outcome":"ok","output":0}]}`
+	input := `{"version":1,"model":"counter","initial":0,"operations":[{"id":1,"function":"increment","input":null,"call":1,"return":2,"outcome":"ok","output":1},{"id":2,"function":"query","input":null,"call":3,"return":4,"outcome":"ok","output":0}]}`
 	if err := os.WriteFile(history, []byte(input), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +168,7 @@ func TestCommandReportsAndReplay(t *testing.T) {
 }
 
 func TestCommandRejectsMalformedInput(t *testing.T) {
-	for _, input := range []string{`{}`, `{} {}`, `{"version":2,"unexpected":true}`, `{"version":2.0}`} {
+	for _, input := range []string{`{}`, `{} {}`, `{"version":1,"unexpected":true}`, `{"version":1.0}`} {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "input.json")
 		if err := os.WriteFile(path, []byte(input), 0600); err != nil {
@@ -182,7 +182,7 @@ func TestCommandRejectsMalformedInput(t *testing.T) {
 }
 
 func TestCheckerTimeoutIsInconclusive(t *testing.T) {
-	h := History{Version: 2, Model: "counter", Initial: json.RawMessage("0")}
+	h := History{Version: 1, Model: "counter", Initial: json.RawMessage("0")}
 	for i := int64(1); i <= 2000; i++ {
 		h.Operations = append(h.Operations, operation(i, "increment", i*2-1, i*2, "ok", value(i)))
 	}
@@ -208,7 +208,7 @@ func TestCheckerTimeoutIsInconclusive(t *testing.T) {
 func TestReportFailureCannotLeaveValidResult(t *testing.T) {
 	dir := t.TempDir()
 	input := filepath.Join(dir, "input.json")
-	data := `{"version":2,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":1,"return":2,"outcome":"ok","output":0}]}`
+	data := `{"version":1,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":1,"return":2,"outcome":"ok","output":0}]}`
 	if err := os.WriteFile(input, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
