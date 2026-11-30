@@ -105,9 +105,9 @@ public class TestRegisterWithGrpc extends BaseTest {
     run(type, lease, Boolean.getBoolean("ratis.robustness.stress")? 8 : 1, true, round);
   }
 
-  private static CompletableFuture<RegisterStateMachine.Reply> send(ClientHistory history, int worker,
+  private static CompletableFuture<RegisterStateMachine.Reply> send(ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history, int worker,
       RaftClient client, RegisterStateMachine.Request request, RaftPeerId peer) {
-    return history.recordRegister(worker, client.getId().toString(), request, peer == null? "leader" : peer.toString(),
+    return history.record(worker, client.getId().toString(), request, peer == null? "leader" : peer.toString(),
         () -> "get".equals(request.getFunction())? client.async().sendReadOnly(request.toMessage(), peer)
             : client.async().send(request.toMessage()));
   }
@@ -130,7 +130,7 @@ public class TestRegisterWithGrpc extends BaseTest {
     final Path report = Paths.get(System.getProperty("ratis.robustness.reports", "target/robustness/histories"))
         .resolve("REGISTER-" + (campaign? "CAMPAIGN" : "CONCURRENT") + "-" + type + "-lease" + lease
             + "-keys" + keyCount + "-seed" + seed + "-" + UUID.randomUUID());
-    final ClientHistory history = new ClientHistory("register");
+    final ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history = new ClientHistory<>(RegisterHistoryAdapter.INSTANCE);
     history.putMetadata("seed", Long.toString(seed));
     history.putMetadata("baseSeed", Long.toString(baseSeed));
     history.putMetadata("round", Integer.toString(round));
@@ -176,7 +176,7 @@ public class TestRegisterWithGrpc extends BaseTest {
         LinearizabilityChecker.fromSystemProperties().check(report), "See " + report);
   }
 
-  private void exerciseABA(MiniRaftCluster cluster, ClientHistory history) throws Exception {
+  private void exerciseABA(MiniRaftCluster cluster, ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history) throws Exception {
     try (RaftClient client = client(cluster)) {
       final long first = send(history, 100, client, RegisterStateMachine.Request.put("key0", "A"), null)
           .get(10, TimeUnit.SECONDS).getVersion();
@@ -193,7 +193,7 @@ public class TestRegisterWithGrpc extends BaseTest {
     }
   }
 
-  private void exercise(MiniRaftClusterWithGrpc cluster, ClientHistory history, GrpcFaultInjection faults,
+  private void exercise(MiniRaftClusterWithGrpc cluster, ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history, GrpcFaultInjection faults,
       int workers, int operations, int keys, int cycles, boolean campaign, long seed) throws Exception {
     final List<Phase> phases = new ArrayList<>();
     final List<Integer> faultModes = new ArrayList<>();
@@ -382,7 +382,7 @@ public class TestRegisterWithGrpc extends BaseTest {
       assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS), "Workload workers did not stop");
     }
   }
-  private void requireProgress(MiniRaftCluster cluster, ClientHistory history, List<RaftPeerId> peers,
+  private void requireProgress(MiniRaftCluster cluster, ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history, List<RaftPeerId> peers,
       int keys, String value) throws Exception {
     JavaUtils.attempt(() -> {
       try (RaftClient recovery = client(cluster)) {

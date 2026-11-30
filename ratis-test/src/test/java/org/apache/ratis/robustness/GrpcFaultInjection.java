@@ -49,11 +49,11 @@ public final class GrpcFaultInjection implements GrpcServices.Customizer, Server
     }
   }
 
-  private final ClientHistory history;
+  private final ClientHistory<?, ?> history;
   private final AtomicReference<Fault> armed = new AtomicReference<>();
   private final AtomicInteger injected = new AtomicInteger();
 
-  public GrpcFaultInjection(ClientHistory history) {
+  public GrpcFaultInjection(ClientHistory<?, ?> history) {
     this.history = history;
   }
 

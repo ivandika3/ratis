@@ -55,7 +55,7 @@ func TestRegisterHistories(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			history := filepath.Join(dir, "input.json")
-			input := `{"version":1,"model":"register","initial":0,"operations":[` + tt.ops + `],"faults":[{"index":100,"action":"heal","detail":"all peers"}]}`
+			input := `{"version":2,"model":"register","initial":{"value":"","version":0},"operations":[` + tt.ops + `],"faults":[{"index":100,"action":"heal","detail":"all peers"}]}`
 			if err := os.WriteFile(history, []byte(input), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -68,7 +68,7 @@ func TestRegisterHistories(t *testing.T) {
 				if err := json.Unmarshal(out.Bytes(), &result); err != nil {
 					t.Fatal(err)
 				}
-				if result.Model != "register/v1" {
+				if result.Model != "register" {
 					t.Fatalf("unexpected model: %s", result.Model)
 				}
 				html, err := os.ReadFile(filepath.Join(dir, "report", "history.html"))
@@ -85,7 +85,19 @@ func TestRegisterDescriptionsContainPayloads(t *testing.T) {
 	if err := json.Unmarshal([]byte(registerOperation(1, "cas", `{"key":"x","value":"B","version":1}`, `{"value":"A","version":2,"success":false}`)), &op); err != nil {
 		t.Fatal(err)
 	}
-	description := registerModel().DescribeOperation(*op.Input, op)
+	adapter, err := registerAdapter(json.RawMessage(`{"value":"","version":0}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	input, err := adapter.DecodeInput(op.Function, op.Input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := adapter.DecodeOutput(op.Output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	description := adapter.Model.DescribeOperation(ModelInput{op.Function, input}, ModelOutput{op.Outcome, output})
 	for _, text := range []string{`"B"`, `"A"`, `"version":2`, `"success":false`} {
 		if !strings.Contains(description, text) {
 			t.Fatalf("description hides %s: %s", text, description)

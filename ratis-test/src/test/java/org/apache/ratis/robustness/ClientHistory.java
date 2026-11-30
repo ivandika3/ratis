@@ -18,7 +18,7 @@
 package org.apache.ratis.robustness;
 
 import org.apache.ratis.protocol.RaftClientReply;
-import org.apache.ratis.protocol.Message;
+import org.apache.ratis.thirdparty.com.google.gson.JsonElement;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -31,11 +31,10 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** Client observations from one JVM, ordered before issuing calls and exposing their completions. */
-public final class ClientHistory {
+public final class ClientHistory<I, O> {
   private static class Operation {
     private final long call;
     private final int client;
@@ -43,18 +42,17 @@ public final class ClientHistory {
     private final String function;
     private final String peer;
     private final long callNanos;
-    private final RegisterStateMachine.Request input;
-    private RegisterStateMachine.Reply output;
+    private final JsonElement input;
+    private JsonElement output;
     private long returnNanos;
     private long returned;
     private String outcome = "unknown";
-    private Long value;
     private Long callId;
     private String server;
     private String error;
 
     Operation(long call, int client, String clientId, String function, String peer, long callNanos,
-        RegisterStateMachine.Request input) {
+        JsonElement input) {
       this.call = call;
       this.client = client;
       this.clientId = clientId;
@@ -73,14 +71,9 @@ public final class ClientHistory {
       if (returned != 0) {
         json.append(",\"returnNanos\":").append(returnNanos);
       }
-      if (input != null) {
-        json.append(",\"input\":").append(input.inputJson());
-      }
+      json.append(",\"input\":").append(input);
       if (output != null) {
-        json.append(",\"output\":").append(output.toJson());
-      }
-      if (value != null) {
-        json.append(",\"value\":").append(value);
+        json.append(",\"output\":").append(output);
       }
       if (callId != null) {
         json.append(",\"callId\":").append(callId).append(",\"server\":").append(quote(server));
@@ -99,15 +92,16 @@ public final class ClientHistory {
   private final String model;
   private final long origin = System.nanoTime();
 
-  public ClientHistory() {
-    this("counter");
-  }
+  private final HistoryAdapter<I, O> adapter;
+  private final JsonElement initial;
 
-  public ClientHistory(String model) {
-    if (!("counter".equals(model) || "register".equals(model))) {
-      throw new IllegalArgumentException("Unknown model " + model);
+  public ClientHistory(HistoryAdapter<I, O> adapter) {
+    this.adapter = Objects.requireNonNull(adapter, "adapter");
+    model = Objects.requireNonNull(adapter.getModel(), "model");
+    if (model.isEmpty()) {
+      throw new IllegalArgumentException("Model must not be empty");
     }
-    this.model = model;
+    initial = Objects.requireNonNull(adapter.getInitialState(), "initial").deepCopy();
   }
 
   public synchronized void putMetadata(String key, String value) {
@@ -119,31 +113,23 @@ public final class ClientHistory {
         + ",\"elapsedNanos\":" + (System.nanoTime() - origin) + "}");
   }
 
-  public CompletableFuture<Long> record(int worker, String clientId, String function, String peer,
-      Supplier<CompletableFuture<RaftClientReply>> request) {
-    return record(worker, clientId, function, peer, null,
-        message -> Long.parseLong(message.getContent().toString(StandardCharsets.UTF_8)), request);
-  }
-
-  public CompletableFuture<RegisterStateMachine.Reply> recordRegister(int worker, String clientId,
-      RegisterStateMachine.Request input, String peer, Supplier<CompletableFuture<RaftClientReply>> request) {
-    return record(worker, clientId, input.getFunction(), peer, input, RegisterStateMachine.Reply::parse, request);
-  }
-
-  private <T> CompletableFuture<T> record(int worker, String clientId, String function, String peer,
-      RegisterStateMachine.Request input, Function<Message, T> decoder,
-      Supplier<CompletableFuture<RaftClientReply>> request) {
-    if (worker < 0 || (input == null? !"counter".equals(model)
-        || !("increment".equals(function) || "query".equals(function)) : !"register".equals(model))) {
-      throw new IllegalArgumentException("Invalid worker or counter operation: " + worker + "/" + function);
+  public CompletableFuture<O> record(int worker, String clientId, I request, String peer,
+      Supplier<CompletableFuture<RaftClientReply>> invocation) {
+    if (worker < 0) {
+      throw new IllegalArgumentException("Negative worker " + worker);
     }
+    final String function = Objects.requireNonNull(adapter.getFunction(request), "function");
+    if (function.isEmpty()) {
+      throw new IllegalArgumentException("Function must not be empty");
+    }
+    final JsonElement input = Objects.requireNonNull(adapter.encodeInput(request), "input").deepCopy();
     final Operation operation;
     synchronized (this) {
       operation = new Operation(++index, worker, Objects.requireNonNull(clientId, "clientId"), function,
           Objects.requireNonNull(peer, "peer"), System.nanoTime() - origin, input);
       operations.add(operation);
     }
-    final CompletableFuture<T> observed = new CompletableFuture<T>() {
+    final CompletableFuture<O> observed = new CompletableFuture<O>() {
       @Override
       public boolean cancel(boolean mayInterruptIfRunning) {
         synchronized (operation) {
@@ -157,19 +143,21 @@ public final class ClientHistory {
     };
     final CompletableFuture<RaftClientReply> future;
     try {
-      future = Objects.requireNonNull(request.get(), "request future");
+      future = Objects.requireNonNull(invocation.get(), "request future");
     } catch (RuntimeException e) {
       complete(operation, null, "unknown", null, e);
       observed.completeExceptionally(e);
       return observed;
     }
     future.whenComplete((reply, failure) -> {
-      T value = null;
+      O value = null;
+      JsonElement output = null;
       Throwable error = failure;
       String outcome = "unknown";
       if (error == null && reply != null && reply.isSuccess()) {
         try {
-          value = decoder.apply(reply.getMessage());
+          value = adapter.decodeReply(reply.getMessage());
+          output = Objects.requireNonNull(adapter.encodeOutput(value), "output").deepCopy();
           outcome = "ok";
         } catch (RuntimeException e) {
           // A malformed successful reply is a harness/model error, never an uncertain write.
@@ -183,7 +171,7 @@ public final class ClientHistory {
         if (operation.returned != 0) {
           return;
         }
-        complete(operation, reply, outcome, value, error);
+        complete(operation, reply, outcome, output, error);
       }
       // Workers can observe completion only after its event has been recorded.
       if (error == null) {
@@ -195,12 +183,11 @@ public final class ClientHistory {
     return observed;
   }
 
-  private synchronized void complete(Operation operation, RaftClientReply reply, String outcome, Object value,
+  private synchronized void complete(Operation operation, RaftClientReply reply, String outcome, JsonElement output,
       Throwable error) {
     operation.returned = ++index;
     operation.outcome = outcome;
-    operation.value = value instanceof Long? (Long)value : null;
-    operation.output = value instanceof RegisterStateMachine.Reply? (RegisterStateMachine.Reply)value : null;
+    operation.output = output;
     operation.returnNanos = System.nanoTime() - origin;
     operation.error = error == null? null : error.toString();
     if (reply != null) {
@@ -217,8 +204,8 @@ public final class ClientHistory {
   public Path write(Path directory) throws IOException {
     final String json;
     synchronized (this) {
-      final StringBuilder b = new StringBuilder("{\"version\":1,\"model\":").append(quote(model))
-          .append(",\"initial\":0,\"metadata\":{");
+      final StringBuilder b = new StringBuilder("{\"version\":2,\"model\":").append(quote(model))
+          .append(",\"initial\":").append(initial).append(",\"metadata\":{");
       boolean comma = false;
       for (Map.Entry<String, String> entry : metadata.entrySet()) {
         if (comma) {

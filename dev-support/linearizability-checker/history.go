@@ -16,7 +16,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -29,7 +28,7 @@ import (
 type History struct {
 	Version    int               `json:"version"`
 	Model      string            `json:"model"`
-	Initial    *int64            `json:"initial"`
+	Initial    json.RawMessage   `json:"initial"`
 	Metadata   map[string]string `json:"metadata,omitempty"`
 	Operations []Operation       `json:"operations"`
 	Faults     []Fault           `json:"faults,omitempty"`
@@ -46,9 +45,8 @@ type Operation struct {
 	Call        int64           `json:"call"`
 	Return      int64           `json:"return"`
 	Outcome     string          `json:"outcome"`
-	Value       *int64          `json:"value,omitempty"`
-	Input       *RegisterInput  `json:"input,omitempty"`
-	Output      *RegisterOutput `json:"output,omitempty"`
+	Input       json.RawMessage `json:"input"`
+	Output      json.RawMessage `json:"output,omitempty"`
 	CallNanos   *int64          `json:"callNanos,omitempty"`
 	ReturnNanos *int64          `json:"returnNanos,omitempty"`
 	Error       string          `json:"error,omitempty"`
@@ -61,12 +59,20 @@ type Fault struct {
 	ElapsedNanos *int64 `json:"elapsedNanos,omitempty"`
 }
 
-func (h History) normalize() ([]porcupine.Operation, error) {
-	if h.Version != 1 || (h.Model != "counter" && h.Model != "register") || h.Initial == nil || *h.Initial != 0 {
-		return nil, fmt.Errorf("expected version 1 counter/register history with initial value zero")
+func (h History) normalize() (porcupine.Model, []porcupine.Operation, error) {
+	if h.Version != 2 || len(h.Initial) == 0 {
+		return porcupine.Model{}, nil, fmt.Errorf("expected version 2 history with an initial state")
+	}
+	factory, found := modelRegistry[h.Model]
+	if !found {
+		return porcupine.Model{}, nil, fmt.Errorf("unknown model %q", h.Model)
+	}
+	adapter, err := factory(h.Initial)
+	if err != nil {
+		return porcupine.Model{}, nil, fmt.Errorf("initial state: %w", err)
 	}
 	if len(h.Operations) == 0 || len(h.Operations) > 10000 {
-		return nil, fmt.Errorf("expected between 1 and 10000 operations")
+		return porcupine.Model{}, nil, fmt.Errorf("expected between 1 and 10000 operations")
 	}
 	ids, indices := make(map[int64]bool), make(map[int64]bool)
 	end := int64(0)
@@ -83,40 +89,44 @@ func (h History) normalize() ([]porcupine.Operation, error) {
 	clients := make(map[int]int)
 	for _, op := range h.Operations {
 		if op.ID <= 0 || ids[op.ID] || op.Client < 0 {
-			return nil, fmt.Errorf("invalid/duplicate operation id or client: %+v", op)
+			return porcupine.Model{}, nil, fmt.Errorf("invalid/duplicate operation id or client: %+v", op)
 		}
 		ids[op.ID] = true
 		if _, ok := clients[op.Client]; !ok {
 			clients[op.Client] = len(clients)
 		}
-		if err := op.validate(h.Model); err != nil {
-			return nil, fmt.Errorf("operation %d: %w", op.ID, err)
+		if op.Function == "" || len(op.Input) == 0 || (op.Outcome != "ok" && op.Outcome != "fail" && op.Outcome != "unknown") {
+			return porcupine.Model{}, nil, fmt.Errorf("operation %d: function, input and valid outcome are required", op.ID)
 		}
+		if (op.Outcome == "ok") != (len(op.Output) != 0) {
+			return porcupine.Model{}, nil, fmt.Errorf("operation %d: only successful operations require output", op.ID)
+		}
+
 		if (op.CallNanos != nil && *op.CallNanos < 0) || (op.ReturnNanos != nil && (*op.ReturnNanos < 0 || (op.CallNanos != nil && *op.ReturnNanos < *op.CallNanos))) {
-			return nil, fmt.Errorf("operation %d: invalid diagnostic elapsed time", op.ID)
+			return porcupine.Model{}, nil, fmt.Errorf("operation %d: invalid diagnostic elapsed time", op.ID)
 		}
 		if err := addIndex(op.Call); err != nil {
-			return nil, err
+			return porcupine.Model{}, nil, err
 		}
 		if op.Return == 0 {
 			if op.Outcome != "unknown" {
-				return nil, fmt.Errorf("operation %d: pending operation must be unknown", op.ID)
+				return porcupine.Model{}, nil, fmt.Errorf("operation %d: pending operation must be unknown", op.ID)
 			}
 		} else {
 			if op.Return <= op.Call {
-				return nil, fmt.Errorf("operation %d: response precedes invocation", op.ID)
+				return porcupine.Model{}, nil, fmt.Errorf("operation %d: response precedes invocation", op.ID)
 			}
 			if err := addIndex(op.Return); err != nil {
-				return nil, err
+				return porcupine.Model{}, nil, err
 			}
 		}
 	}
 	for _, fault := range h.Faults {
 		if fault.Action == "" || (fault.ElapsedNanos != nil && *fault.ElapsedNanos < 0) {
-			return nil, fmt.Errorf("fault action is required")
+			return porcupine.Model{}, nil, fmt.Errorf("fault action is required")
 		}
 		if err := addIndex(fault.Index); err != nil {
-			return nil, err
+			return porcupine.Model{}, nil, err
 		}
 	}
 	operations := make([]porcupine.Operation, 0, len(h.Operations))
@@ -126,57 +136,24 @@ func (h History) normalize() ([]porcupine.Operation, error) {
 			// The caller's timeout does not establish when execution stopped.
 			ret = end + 1
 		}
-		var input interface{} = op.Function
-		if h.Model == "register" {
-			input = *op.Input
+		input, err := adapter.DecodeInput(op.Function, op.Input)
+		if err != nil {
+			return porcupine.Model{}, nil, fmt.Errorf("operation %d input: %w", op.ID, err)
 		}
+		var output interface{}
+		if op.Outcome == "ok" {
+			output, err = adapter.DecodeOutput(op.Output)
+			if err != nil {
+				return porcupine.Model{}, nil, fmt.Errorf("operation %d output: %w", op.ID, err)
+			}
+		}
+
 		operations = append(operations, porcupine.Operation{
-			ClientId: clients[op.Client], Input: input, Output: op,
+			ClientId: clients[op.Client], Input: ModelInput{op.Function, input}, Output: ModelOutput{op.Outcome, output},
 			Call: op.Call, Return: ret, Metadata: op,
 		})
 	}
-	return operations, nil
-}
-
-func counterModel(initial int64) porcupine.Model {
-	model := porcupine.NondeterministicModel{
-		Init: func() []interface{} { return []interface{}{initial} },
-		StepContext: func(ctx context.Context, state, input, output interface{}) []interface{} {
-			if ctx.Err() != nil {
-				return nil
-			}
-			n, function, op := state.(int64), input.(string), output.(Operation)
-			if op.Outcome == "fail" || (op.Outcome == "unknown" && function == "query") {
-				return []interface{}{n}
-			}
-			if op.Outcome == "unknown" {
-				if n == math.MaxInt64 {
-					return []interface{}{n}
-				}
-				return []interface{}{n, n + 1}
-			}
-			if function == "query" && *op.Value == n {
-				return []interface{}{n}
-			}
-			if function == "increment" && n < math.MaxInt64 && *op.Value == n+1 {
-				return []interface{}{n + 1}
-			}
-			return nil
-		},
-		Equal: func(a, b interface{}) bool { return a.(int64) == b.(int64) },
-		Hash:  func(state interface{}) uint64 { return uint64(state.(int64)) },
-		DescribeOperation: func(input, output interface{}) string {
-			op := output.(Operation)
-			result := op.Outcome
-			if op.Value != nil {
-				result = fmt.Sprint(*op.Value)
-			}
-			return fmt.Sprintf("%s → %s (id %d)", input, result, op.ID)
-		},
-		DescribeState:             func(state interface{}) string { return fmt.Sprint(state) },
-		DescribeOperationMetadata: describeOperationMetadata,
-	}
-	return model.ToModel()
+	return adapter.Model, operations, nil
 }
 
 func describeOperationMetadata(metadata interface{}) string {
