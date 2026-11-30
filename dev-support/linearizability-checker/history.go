@@ -17,6 +17,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 
@@ -35,29 +36,34 @@ type History struct {
 }
 
 type Operation struct {
-	ID       int64  `json:"id"`
-	Client   int    `json:"client"`
-	ClientID string `json:"clientId,omitempty"`
-	CallID   *int64 `json:"callId,omitempty"`
-	Peer     string `json:"peer,omitempty"`
-	Server   string `json:"server,omitempty"`
-	Function string `json:"function"`
-	Call     int64  `json:"call"`
-	Return   int64  `json:"return"`
-	Outcome  string `json:"outcome"`
-	Value    *int64 `json:"value,omitempty"`
-	Error    string `json:"error,omitempty"`
+	ID          int64           `json:"id"`
+	Client      int             `json:"client"`
+	ClientID    string          `json:"clientId,omitempty"`
+	CallID      *int64          `json:"callId,omitempty"`
+	Peer        string          `json:"peer,omitempty"`
+	Server      string          `json:"server,omitempty"`
+	Function    string          `json:"function"`
+	Call        int64           `json:"call"`
+	Return      int64           `json:"return"`
+	Outcome     string          `json:"outcome"`
+	Value       *int64          `json:"value,omitempty"`
+	Input       *RegisterInput  `json:"input,omitempty"`
+	Output      *RegisterOutput `json:"output,omitempty"`
+	CallNanos   *int64          `json:"callNanos,omitempty"`
+	ReturnNanos *int64          `json:"returnNanos,omitempty"`
+	Error       string          `json:"error,omitempty"`
 }
 
 type Fault struct {
-	Index  int64  `json:"index"`
-	Action string `json:"action"`
-	Detail string `json:"detail"`
+	Index        int64  `json:"index"`
+	Action       string `json:"action"`
+	Detail       string `json:"detail"`
+	ElapsedNanos *int64 `json:"elapsedNanos,omitempty"`
 }
 
 func (h History) normalize() ([]porcupine.Operation, error) {
-	if h.Version != 1 || h.Model != "counter" || h.Initial == nil || *h.Initial != 0 {
-		return nil, fmt.Errorf("expected version 1 counter history with initial value zero")
+	if h.Version != 1 || (h.Model != "counter" && h.Model != "register") || h.Initial == nil || *h.Initial != 0 {
+		return nil, fmt.Errorf("expected version 1 counter/register history with initial value zero")
 	}
 	if len(h.Operations) == 0 || len(h.Operations) > 10000 {
 		return nil, fmt.Errorf("expected between 1 and 10000 operations")
@@ -83,14 +89,11 @@ func (h History) normalize() ([]porcupine.Operation, error) {
 		if _, ok := clients[op.Client]; !ok {
 			clients[op.Client] = len(clients)
 		}
-		if op.Function != "increment" && op.Function != "query" {
-			return nil, fmt.Errorf("operation %d: unknown function %q", op.ID, op.Function)
+		if err := op.validate(h.Model); err != nil {
+			return nil, fmt.Errorf("operation %d: %w", op.ID, err)
 		}
-		if op.Outcome != "ok" && op.Outcome != "fail" && op.Outcome != "unknown" {
-			return nil, fmt.Errorf("operation %d: unknown outcome %q", op.ID, op.Outcome)
-		}
-		if (op.Outcome == "ok") != (op.Value != nil) || (op.Value != nil && *op.Value < 0) {
-			return nil, fmt.Errorf("operation %d: only successful operations require a nonnegative value", op.ID)
+		if (op.CallNanos != nil && *op.CallNanos < 0) || (op.ReturnNanos != nil && (*op.ReturnNanos < 0 || (op.CallNanos != nil && *op.ReturnNanos < *op.CallNanos))) {
+			return nil, fmt.Errorf("operation %d: invalid diagnostic elapsed time", op.ID)
 		}
 		if err := addIndex(op.Call); err != nil {
 			return nil, err
@@ -109,7 +112,7 @@ func (h History) normalize() ([]porcupine.Operation, error) {
 		}
 	}
 	for _, fault := range h.Faults {
-		if fault.Action == "" {
+		if fault.Action == "" || (fault.ElapsedNanos != nil && *fault.ElapsedNanos < 0) {
 			return nil, fmt.Errorf("fault action is required")
 		}
 		if err := addIndex(fault.Index); err != nil {
@@ -123,8 +126,12 @@ func (h History) normalize() ([]porcupine.Operation, error) {
 			// The caller's timeout does not establish when execution stopped.
 			ret = end + 1
 		}
+		var input interface{} = op.Function
+		if h.Model == "register" {
+			input = *op.Input
+		}
 		operations = append(operations, porcupine.Operation{
-			ClientId: clients[op.Client], Input: op.Function, Output: op,
+			ClientId: clients[op.Client], Input: input, Output: op,
 			Call: op.Call, Return: ret, Metadata: op,
 		})
 	}
@@ -166,15 +173,18 @@ func counterModel(initial int64) porcupine.Model {
 			}
 			return fmt.Sprintf("%s → %s (id %d)", input, result, op.ID)
 		},
-		DescribeState: func(state interface{}) string { return fmt.Sprint(state) },
-		DescribeOperationMetadata: func(metadata interface{}) string {
-			op := metadata.(Operation)
-			callID := "unknown"
-			if op.CallID != nil {
-				callID = fmt.Sprint(*op.CallID)
-			}
-			return fmt.Sprintf("client=%s peer=%s server=%s callId=%v error=%s", op.ClientID, op.Peer, op.Server, callID, op.Error)
-		},
+		DescribeState:             func(state interface{}) string { return fmt.Sprint(state) },
+		DescribeOperationMetadata: describeOperationMetadata,
 	}
 	return model.ToModel()
+}
+
+func describeOperationMetadata(metadata interface{}) string {
+	op := metadata.(Operation)
+	data, _ := json.Marshal(op)
+	callID := "unknown"
+	if op.CallID != nil {
+		callID = fmt.Sprint(*op.CallID)
+	}
+	return "callId=" + callID + " " + string(data)
 }

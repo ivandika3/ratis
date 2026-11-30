@@ -22,13 +22,15 @@ import org.apache.ratis.client.RaftClient;
 import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.server.RaftServerConfigKeys.Read.ReadIndex.Type;
 import org.apache.ratis.util.JavaUtils;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -46,6 +48,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -55,17 +58,26 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Timeout(180)
 @EnabledIfSystemProperty(named = "ratis.robustness.enabled", matches = "true")
 public class TestRobustnessWithProcesses extends BaseTest {
-  @ParameterizedTest(name = "crash, lease={0}")
-  @ValueSource(booleans = {false, true})
-  public void testCrashAndRecover(boolean lease) throws Exception {
-    run(false, lease);
+  static Stream<Arguments> crashModes() {
+    return Stream.of(Type.values()).flatMap(type -> Stream.of(false, true).flatMap(lease ->
+        Stream.of(false, true).map(snapshot -> Arguments.of(type, lease, snapshot))));
   }
 
-  @ParameterizedTest(name = "pause, lease={0}")
-  @ValueSource(booleans = {false, true})
+  static Stream<Arguments> pauseModes() {
+    return Stream.of(Type.values()).flatMap(type -> Stream.of(false, true).map(lease -> Arguments.of(type, lease)));
+  }
+
+  @ParameterizedTest(name = "crash, {0}, lease={1}, snapshot={2}")
+  @MethodSource("crashModes")
+  public void testCrashAndRecover(Type type, boolean lease, boolean snapshot) throws Exception {
+    run(false, type, lease, snapshot);
+  }
+
+  @ParameterizedTest(name = "pause, {0}, lease={1}")
+  @MethodSource("pauseModes")
   @EnabledOnOs({OS.LINUX, OS.MAC})
-  public void testPausedLeaderLease(boolean lease) throws Exception {
-    run(true, lease);
+  public void testPausedLeaderLease(Type type, boolean lease) throws Exception {
+    run(true, type, lease, false);
   }
 
   private static CompletableFuture<Long> send(ClientHistory history, int worker, RaftClient client, boolean write,
@@ -75,29 +87,31 @@ public class TestRobustnessWithProcesses extends BaseTest {
             : client.async().sendReadOnly(CounterStateMachine.QUERY, peer));
   }
 
-  private void run(boolean pause, boolean lease) throws Exception {
+  private void run(boolean pause, Type type, boolean lease, boolean snapshot) throws Exception {
     final LinearizabilityChecker checker = LinearizabilityChecker.fromSystemProperties();
     final long seed = Long.getLong("ratis.robustness.seed", 1);
     final int count = Integer.getInteger("ratis.robustness.operations", 30);
     assertTrue(count >= 10 && count <= 1000, "operations per worker must be between 10 and 1000");
     final Path report = Paths.get(System.getProperty("ratis.robustness.reports", "target/robustness/histories"))
-        .resolve("PROCESS-" + (pause? "PAUSE" : "CRASH") + "-lease" + lease + "-seed" + seed + "-" + UUID.randomUUID());
+        .resolve("PROCESS-" + (pause? "PAUSE" : "CRASH") + "-" + type + "-snapshot" + snapshot
+            + "-lease" + lease + "-seed" + seed + "-" + UUID.randomUUID());
     final ClientHistory history = new ClientHistory();
     history.putMetadata("seed", Long.toString(seed));
     history.putMetadata("scenario", pause? "process-pause" : "process-crash");
     history.putMetadata("leaderLease", Boolean.toString(lease));
-    history.putMetadata("readIndex", "COMMIT_INDEX");
+    history.putMetadata("readIndex", type.toString());
+    history.putMetadata("snapshot", Boolean.toString(snapshot));
     history.putMetadata("operationsPerWorker", Integer.toString(count));
     history.putMetadata("revision", System.getProperty("ratis.robustness.revision", "unknown"));
     history.putMetadata("workingTreeDirty", System.getProperty("ratis.robustness.dirty", "unknown"));
-    try (ProcessCluster cluster = new ProcessCluster(report, lease)) {
+    try (ProcessCluster cluster = new ProcessCluster(report, lease, type)) {
       history.putMetadata("group", cluster.group.toString());
       cluster.start(true);
       final RaftPeerId leader = writeUntilReady(cluster, history, null);
       exercise(cluster, history, leader, seed, count, pause);
       if (!pause) {
         final Map<RaftPeerId, Long> snapshots = new LinkedHashMap<>();
-        if (lease) {
+        if (snapshot) {
           try (RaftClient client = cluster.client(null)) {
             for (RaftPeer peer : cluster.group.getPeers()) {
               history.fault("snapshot", peer.getId().toString());

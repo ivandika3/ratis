@@ -49,7 +49,7 @@ public final class RaftServerProcess {
   public static void main(String[] args) throws Exception {
     final RaftPeerId id = RaftPeerId.valueOf(args[0]);
     final List<RaftPeer> peers = new ArrayList<>();
-    for (int i = 6; i < args.length; i++) {
+    for (int i = 7; i < args.length; i++) {
       final String[] peer = args[i].split("=", 2);
       peers.add(RaftPeer.newBuilder().setId(peer[0]).setAddress(peer[1]).build());
     }
@@ -61,6 +61,7 @@ public final class RaftServerProcess {
     RaftServerConfigKeys.setStorageDir(properties, Collections.singletonList(Paths.get(args[2]).toFile()));
     RaftServerConfigKeys.Read.setOption(properties, RaftServerConfigKeys.Read.Option.LINEARIZABLE);
     RaftServerConfigKeys.Read.setLeaderLeaseEnabled(properties, Boolean.parseBoolean(args[4]));
+    RaftServerConfigKeys.Read.ReadIndex.setType(properties, RaftServerConfigKeys.Read.ReadIndex.Type.valueOf(args[6]));
     RaftServerConfigKeys.Snapshot.setAutoTriggerEnabled(properties, false);
     RaftServerConfigKeys.Snapshot.setCreationGap(properties, 1);
     RaftServerConfigKeys.Log.setPreallocatedSize(properties, SizeInBytes.valueOf("1KB"));

@@ -1042,6 +1042,9 @@
             <configuration>
               <includes combine.self="override">
                 <include>**/TestClientHistory.java</include>
+                <include>**/TestRegisterStateMachine.java</include>
+                <include>**/TestRegisterWithGrpc.java</include>
+                <include>**/TestGrpcFaultInjection.java</include>
                 <include>**/TestLinearizabilityChecker.java</include>
                 <include>**/TestRobustnessWithGrpc.java</include>
                 <include>**/TestRobustnessWithProcesses.java</include>

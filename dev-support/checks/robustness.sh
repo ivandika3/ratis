@@ -27,6 +27,23 @@ REPORT_DIR="$(cd "$REPORT_DIR" && pwd)"
 trap 'rc=$?; if [[ $rc -ne 0 ]]; then printf "Robustness checks failed; see output.log, go-output.log and histories.\n" > "$REPORT_DIR/summary.txt"; fi' EXIT
 rm -f "$REPORT_DIR/summary.txt"
 
+robustness_seed=${ROBUSTNESS_SEED:-1}
+if [[ ! "$robustness_seed" =~ ^-?[0-9]{1,18}$ ]]; then
+  echo "ROBUSTNESS_SEED must be an integer with at most 18 digits." >&2
+  exit 1
+fi
+verify_mode=bounded
+for arg in "$@"; do
+  if [[ "$arg" == '-Dratis.robustness.stress=true' ]]; then
+    verify_mode=stress
+  elif [[ "$arg" == '-Dratis.robustness.stress=false' ]]; then
+    verify_mode=bounded
+  fi
+done
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dev-support/linearizability-checker -p 'test_*.py'
+# Exclude stale reports from a previous local invocation when checking actual execution.
+rm -f "$ROOT"/ratis-test/target/surefire-reports/TEST-*.xml
+
 (
   cd "$ROOT/dev-support/linearizability-checker"
   go version
@@ -51,9 +68,12 @@ set +e
 "$MVN" -B --fail-at-end -pl ratis-test -am -Probustness-tests \
   -Dratis.robustness.checker="$REPORT_DIR/linearizability-checker" \
   -Dratis.robustness.reports="$REPORT_DIR/histories" \
-  -Dratis.robustness.revision="${revision:-unknown}" -Dratis.robustness.dirty="$dirty" "$@" test 2>&1 | tee "$REPORT_DIR/output.log"
+  -Dratis.robustness.revision="${revision:-unknown}" -Dratis.robustness.dirty="$dirty" "-Dratis.robustness.seed=$robustness_seed" "$@" test 2>&1 | tee "$REPORT_DIR/output.log"
 rc=${PIPESTATUS[0]}
 set -e
+if [[ "$rc" == 0 ]]; then
+  python3 dev-support/linearizability-checker/verify-results.py --mode "$verify_mode" || rc=$?
+fi
 
 mkdir -p "$REPORT_DIR/surefire-reports"
 for report in "$ROOT"/ratis-test/target/surefire-reports/*robustness* "$ROOT"/ratis-test/target/surefire-reports/*TestRobustnessWithGrpc*; do

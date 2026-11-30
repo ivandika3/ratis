@@ -133,9 +133,20 @@ func run(args []string, stdout io.Writer) int {
 		return emit(3, err)
 	}
 	model := counterModel(*h.Initial)
+	if h.Model == "register" {
+		model = registerModel()
+		result.Model = "register/v1"
+	}
 	start := time.Now()
 	verdict, info := porcupine.CheckOperationsVerbose(model, operations, *timeout)
 	result.DurationNanos = time.Since(start).Nanoseconds()
+	for _, fault := range h.Faults {
+		detail := fault.Detail
+		if fault.ElapsedNanos != nil {
+			detail += fmt.Sprintf(" (elapsed %s)", time.Duration(*fault.ElapsedNanos))
+		}
+		info.AddAnnotations([]porcupine.Annotation{{Tag: "Faults", Start: fault.Index, Description: fault.Action, Details: detail, BackgroundColor: "#B3E5FC"}})
+	}
 	code := 2
 	result.Result = "inconclusive"
 	if verdict == porcupine.Ok {
