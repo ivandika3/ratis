@@ -27,6 +27,7 @@ import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.retry.RetryPolicies;
 import org.apache.ratis.rpc.SupportedRpcType;
+import org.apache.ratis.server.RaftServerConfigKeys.Read.ReadIndex.Type;
 import org.apache.ratis.util.NetUtils;
 import org.apache.ratis.util.TimeDuration;
 
@@ -47,11 +48,13 @@ final class ProcessCluster implements AutoCloseable {
   final RaftGroup group;
   private final Path directory;
   private final boolean lease;
+  private final Type readIndexType;
   private final Map<RaftPeerId, Process> processes = new LinkedHashMap<>();
 
-  ProcessCluster(Path directory, boolean lease) throws IOException {
+  ProcessCluster(Path directory, boolean lease, Type readIndexType) throws IOException {
     this.directory = directory.toAbsolutePath();
     this.lease = lease;
+    this.readIndexType = readIndexType;
     Files.createDirectories(this.directory);
     final List<RaftPeer> peers = new ArrayList<>();
     for (int i = 0; i < 3; i++) {
@@ -102,7 +105,7 @@ final class ProcessCluster implements AutoCloseable {
         System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
         RaftServerProcess.class.getName(), peer.toString(), group.getGroupId().getUuid().toString(),
         directory.resolve("storage").resolve(peer.toString()).toString(), Boolean.toString(format),
-        Boolean.toString(lease), ready(peer).toString()));
+        Boolean.toString(lease), ready(peer).toString(), readIndexType.name()));
     for (RaftPeer server : group.getPeers()) {
       command.add(server.getId() + "=" + server.getAddress());
     }

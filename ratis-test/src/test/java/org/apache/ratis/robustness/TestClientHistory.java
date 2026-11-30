@@ -132,4 +132,21 @@ public class TestClientHistory {
     assertTrue(json.contains("\"index\":1,\"action\":\"isolate\""), json);
     assertTrue(json.contains("\"call\":2,\"return\":3"), json);
   }
+  @Test
+  public void testRegisterHistoryPreservesFullResponsesAndElapsedTimes() throws Exception {
+    final ClientHistory history = new ClientHistory("register");
+    final RegisterStateMachine.Reply result = history.recordRegister(0, "client",
+        RegisterStateMachine.Request.cas("x", "B", 0), "s0",
+        () -> CompletableFuture.completedFuture(reply("{\"value\":\"A\",\"version\":1,\"success\":false}"))).join();
+    assertTrue(!result.isSuccess());
+    history.fault("heal", "s0");
+    final String json = save(history);
+    assertTrue(json.contains("\"model\":\"register\""), json);
+    assertTrue(json.contains("\"input\":{\"key\":\"x\",\"value\":\"B\",\"version\":0}"), json);
+    assertTrue(json.contains("\"output\":{\"value\":\"A\",\"version\":1,\"success\":false}"), json);
+    assertTrue(json.contains("\"callNanos\":"), json);
+    assertTrue(json.contains("\"returnNanos\":"), json);
+    assertTrue(json.contains("\"elapsedNanos\":"), json);
+  }
+
 }
