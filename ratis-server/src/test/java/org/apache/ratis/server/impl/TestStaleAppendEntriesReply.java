@@ -43,6 +43,8 @@ import org.apache.ratis.util.TimeDuration;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.io.File;
@@ -51,6 +53,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -111,6 +114,132 @@ public class TestStaleAppendEntriesReply extends BaseTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  @Timeout(30)
+  public void delayedAppendCannotReplaceHigherTermCommittedEntries(boolean compose) throws Exception {
+    final RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(),
+        Arrays.asList(peer(LEADER), peer(FOLLOWER), peer(CANDIDATE)));
+    final File volume = new File(getTestDir(), "delayed-append-" + compose);
+    FileUtils.deleteFully(volume);
+    try (MetadataGateServer follower = newServer(group, volume, compose)) {
+      follower.start();
+      Assertions.assertEquals(AppendResult.SUCCESS, follower.appendEntries(appendEntries(group, 1, 0, 0)).getResult());
+      follower.holdNextAppend.set(true);
+      final AppendEntriesRequestProto oldRequest = appendEntries(group, 1, 1, 1, TermIndex.valueOf(1, 0))
+          .toBuilder().addEntries(LogProtoUtils.toLogEntryProto(0, 1, 2)).build();
+      final CompletableFuture<AppendEntriesReplyProto> oldReply = CompletableFuture.supplyAsync(() -> {
+        try {
+          return follower.appendEntries(oldRequest);
+        } catch (IOException e) {
+          throw new CompletionException(e);
+        }
+      });
+      try {
+        Assertions.assertTrue(follower.accepted.await(10, TimeUnit.SECONDS), "Old append was not accepted");
+        final AppendEntriesRequestProto replacement = appendEntries(group, 2, 2, 1, TermIndex.valueOf(1, 0))
+            .toBuilder().setLeaderCommit(1).build();
+        Assertions.assertEquals(AppendResult.SUCCESS, follower.appendEntries(replacement).getResult());
+        JavaUtils.attempt(() -> Assertions.assertEquals(1, follower.getState().getLastAppliedIndex()),
+            100, HUNDRED_MILLIS, "higher-term entry applied", LOG);
+        follower.resume.complete(null);
+        Assertions.assertEquals(AppendResult.NOT_LEADER, oldReply.get(10, TimeUnit.SECONDS).getResult());
+        Assertions.assertEquals(2, follower.getRaftLog().get(1).getTerm(),
+            "Delayed lower-term append replaced a committed higher-term entry");
+        Assertions.assertEquals(2, follower.getRaftLog().getNextIndex(),
+            "Delayed lower-term append resurrected its uncommitted suffix");
+      } finally {
+        follower.resume.complete(null);
+        oldReply.handle((reply, failure) -> null).get(10, TimeUnit.SECONDS);
+      }
+    }
+  }
+
+  @Test
+  @Timeout(30)
+  public void higherTermAppendCannotAcknowledgeAnOlderComposedAppend() throws Exception {
+    final RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(),
+        Arrays.asList(peer(LEADER), peer(FOLLOWER), peer(CANDIDATE)));
+    final File volume = new File(getTestDir(), "composed-append");
+    FileUtils.deleteFully(volume);
+    try (MetadataGateServer follower = newServer(group, volume, true)) {
+      follower.start();
+      Assertions.assertEquals(AppendResult.SUCCESS, follower.appendEntries(appendEntries(group, 1, 0, 0)).getResult());
+      final AppendBlocker blocker = new AppendBlocker();
+      CodeInjectionForTesting.put(RaftServerImpl.APPEND_ENTRIES_BEFORE_APPEND_LOG, blocker);
+      try {
+        final CompletableFuture<AppendEntriesReplyProto> oldReply = follower.appendEntriesAsync(
+            appendEntries(group, 1, 1, 1, TermIndex.valueOf(1, 0)));
+        Assertions.assertTrue(blocker.awaitBlocked(10, TimeUnit.SECONDS));
+        final AppendEntriesRequestProto replacement = appendEntries(group, 2, 2, 1, TermIndex.valueOf(1, 0))
+            .toBuilder().setLeaderCommit(1).build();
+        final CompletableFuture<AppendEntriesReplyProto> replacementReply = follower.appendEntriesAsync(replacement);
+        Assertions.assertEquals(2, follower.getState().getCurrentTerm());
+        blocker.release();
+        Assertions.assertEquals(AppendResult.NOT_LEADER, oldReply.get(10, TimeUnit.SECONDS).getResult());
+        Assertions.assertEquals(AppendResult.INCONSISTENCY, replacementReply.get(10, TimeUnit.SECONDS).getResult(),
+            "Sharing a stale append's future must not acknowledge an entry that was never appended");
+        Assertions.assertEquals(AppendResult.SUCCESS, follower.appendEntries(replacement).getResult());
+        Assertions.assertEquals(2, follower.getRaftLog().get(1).getTerm());
+      } finally {
+        blocker.release();
+        CodeInjectionForTesting.remove(RaftServerImpl.APPEND_ENTRIES_BEFORE_APPEND_LOG);
+      }
+    }
+  }
+
+  @Test
+  @Timeout(30)
+  public void pausedAppendDoesNotPreventReplicationAfterResume() throws Exception {
+    final RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(),
+        Arrays.asList(peer(LEADER), peer(FOLLOWER), peer(CANDIDATE)));
+    final File volume = new File(getTestDir(), "paused-append");
+    FileUtils.deleteFully(volume);
+    try (MetadataGateServer follower = newServer(group, volume, true)) {
+      follower.start();
+      Assertions.assertEquals(AppendResult.SUCCESS, follower.appendEntries(appendEntries(group, 1, 0, 0)).getResult());
+      final AppendBlocker blocker = new AppendBlocker();
+      CodeInjectionForTesting.put(RaftServerImpl.APPEND_ENTRIES_BEFORE_APPEND_LOG, blocker);
+      try {
+        final AppendEntriesRequestProto request = appendEntries(group, 1, 1, 1, TermIndex.valueOf(1, 0));
+        final CompletableFuture<AppendEntriesReplyProto> reply = follower.appendEntriesAsync(request);
+        Assertions.assertTrue(blocker.awaitBlocked(10, TimeUnit.SECONDS));
+        Assertions.assertTrue(follower.pause());
+        blocker.release();
+        Assertions.assertThrows(java.util.concurrent.ExecutionException.class,
+            () -> reply.get(10, TimeUnit.SECONDS));
+        Assertions.assertTrue(follower.resume());
+        Assertions.assertEquals(AppendResult.SUCCESS, follower.appendEntries(request).getResult(),
+            "A transient pause must not fail the composed append chain permanently");
+      } finally {
+        blocker.release();
+        CodeInjectionForTesting.remove(RaftServerImpl.APPEND_ENTRIES_BEFORE_APPEND_LOG);
+      }
+    }
+  }
+
+  /** Pause accepted appends before they join the log's composed append queue. */
+  private static final class MetadataGateServer extends RaftServerImpl {
+    private final AtomicBoolean holdNextAppend = new AtomicBoolean();
+    private final CountDownLatch accepted = new CountDownLatch(1);
+    private final CompletableFuture<Void> resume = new CompletableFuture<>();
+
+    MetadataGateServer(RaftGroup group, RaftServerProxy proxy) throws IOException {
+      super(group, new BaseStateMachine(), proxy, RaftStorage.StartupOption.FORMAT);
+    }
+
+    @Override
+    synchronized CompletableFuture<Void> changeToFollowerAndPersistMetadata(long term, boolean allowListener,
+        Object reason) throws IOException {
+      final CompletableFuture<Void> persisted = super.changeToFollowerAndPersistMetadata(term, allowListener, reason);
+      if (reason == Op.APPEND_ENTRIES && holdNextAppend.compareAndSet(true, false)) {
+        accepted.countDown();
+        return persisted.thenCompose(ignored -> resume);
+      }
+      return persisted;
+    }
+  }
+
   /** Blocks the follower's RaftLog append for non-heartbeat appends until released. */
   private static final class AppendBlocker implements CodeInjectionForTesting.Code {
     private final AtomicBoolean blockedOnce = new AtomicBoolean();
@@ -147,9 +276,14 @@ public class TestStaleAppendEntriesReply extends BaseTest {
     return RaftPeer.newBuilder().setId(id).setAddress("127.0.0.1:0").build();
   }
 
-  private static RaftServerImpl newServer(RaftGroup group, File storageVolume) throws IOException {
+  private static MetadataGateServer newServer(RaftGroup group, File storageVolume) throws IOException {
+    return newServer(group, storageVolume, true);
+  }
+
+  private static MetadataGateServer newServer(RaftGroup group, File storageVolume, boolean compose) throws IOException {
     final RaftProperties properties = new RaftProperties();
     RaftServerConfigKeys.setStorageDir(properties, Collections.singletonList(storageVolume));
+    RaftServerConfigKeys.Log.setAppendEntriesComposeEnabled(properties, compose);
     RaftServerConfigKeys.Rpc.setTimeoutMin(properties, TimeDuration.valueOf(60, TimeUnit.SECONDS));
     RaftServerConfigKeys.Rpc.setTimeoutMax(properties, TimeDuration.valueOf(61, TimeUnit.SECONDS));
     RaftServerConfigKeys.Rpc.setFirstElectionTimeoutMin(properties, TimeDuration.valueOf(60, TimeUnit.SECONDS));
@@ -161,7 +295,7 @@ public class TestStaleAppendEntriesReply extends BaseTest {
     Mockito.when(proxy.getProperties()).thenReturn(properties);
     Mockito.when(proxy.getThreadGroup()).thenReturn(new ThreadGroup("stale-append-reply"));
     Mockito.when(proxy.getServerRpc()).thenReturn(Mockito.mock(RaftServerRpc.class));
-    return new RaftServerImpl(group, new BaseStateMachine(), proxy, RaftStorage.StartupOption.FORMAT);
+    return new MetadataGateServer(group, proxy);
   }
 
   private static AppendEntriesRequestProto appendEntries(RaftGroup group, long term, long callId, long index) {
