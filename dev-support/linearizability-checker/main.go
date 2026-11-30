@@ -43,11 +43,11 @@ type Result struct {
 }
 
 func run(args []string, stdout io.Writer) int {
-	result := Result{Version: 2, Checker: "porcupine/v1.3.1", Result: "error"}
+	result := Result{Version: 1, Checker: "porcupine/v1.3.1", Result: "error"}
 	flags := flag.NewFlagSet("linearizability-checker", flag.ContinueOnError)
 	var usage bytes.Buffer
 	flags.SetOutput(&usage)
-	history := flags.String("history", "", "version 2 Ratis history JSON")
+	history := flags.String("history", "", "version 1 Ratis history JSON")
 	output := flags.String("output", "", "report directory (required)")
 	timeout := flags.Duration("timeout", 10*time.Second, "positive checker time budget")
 	emit := func(code int, err error) int {

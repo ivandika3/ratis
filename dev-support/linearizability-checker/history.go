@@ -60,8 +60,8 @@ type Fault struct {
 }
 
 func (h History) normalize() (porcupine.Model, []porcupine.Operation, error) {
-	if h.Version != 2 || len(h.Initial) == 0 {
-		return porcupine.Model{}, nil, fmt.Errorf("expected version 2 history with an initial state")
+	if h.Version != 1 || len(h.Initial) == 0 {
+		return porcupine.Model{}, nil, fmt.Errorf("expected version 1 history with an initial state")
 	}
 	factory, found := modelRegistry[h.Model]
 	if !found {

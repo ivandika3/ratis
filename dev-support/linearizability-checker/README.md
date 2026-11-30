@@ -91,7 +91,7 @@ Exit codes are `0` valid, `1` invalid, `2` inconclusive, and `3` malformed input
 
 ## History contract
 
-Version 2 histories contain `version: 2`, a registered `model` name, model-defined `initial` JSON, a nonempty `operations` array, optional string-valued `metadata`, and optional `faults`. The counter starts with `initial: 0`; registers start with `initial: {"value":"","version":0}`, the default state for each independent key. The previous development format is unsupported and rejected. Use its corresponding Git revision to replay older histories. Each operation contains:
+Version 1 histories contain `version: 1`, a registered `model` name, model-defined `initial` JSON, a nonempty `operations` array, optional string-valued `metadata`, and optional `faults`. The counter starts with `initial: 0`; registers start with `initial: {"value":"","version":0}`, the default state for each independent key. Each operation contains:
 
 | Field | Meaning |
 | --- | --- |
@@ -108,7 +108,7 @@ Version 2 histories contain `version: 2`, a registered `model` name, model-defin
 
 A fault has a unique positive `index`, nonempty `action`, `detail`, and optional diagnostic `elapsedNanos`. Observation indices order events across all clients and faults; they need not be contiguous. The file is limited to 16 MiB and 10,000 operations. Unknown fields, impossible intervals and duplicate IDs/indices are rejected.
 
-The Go reader validates the common envelope, identities, outcomes and observation order. The explicit registry in `model.go` selects a model adapter, which strictly decodes its own initial state and operation payloads and provides the Porcupine model. Adding a model requires a Java adapter, a Go adapter/model and registry entry, and a workload; it does not require adding model-specific branches to the recorder or normalizer. `result.json` uses version 2 and reports the same model name as the input history.
+The Go reader validates the common envelope, identities, outcomes and observation order. The explicit registry in `model.go` selects a model adapter, which strictly decodes its own initial state and operation payloads and provides the Porcupine model. Adding a model requires a Java adapter, a Go adapter/model and registry entry, and a workload; it does not require adding model-specific branches to the recorder or normalizer. `result.json` uses version 1 and reports the same model name as the input history.
 
 The recorder snapshots adapter-supplied JSON so subsequent mutation cannot rewrite observations. Adapter methods must be thread-safe. Payload encoding/decoding failures are harness errors. The recorder logs invocation before calling the public API, and completion before exposing the returned future's result to the workload. Internal RPC retries remain one operation. If an application opens a new client or issues another public call after failure, that is a new operation with its own identity. Cancellation is recorded as unknown and cannot be overwritten by a late reply. Malformed successful payloads are harness errors.
 

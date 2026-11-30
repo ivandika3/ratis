@@ -31,13 +31,12 @@ func TestUniformHistoryFormat(t *testing.T) {
 		name, history string
 		code          int
 	}{
-		{"counter", `{"version":2,"model":"counter","initial":0,"operations":[{"id":1,"function":"increment","input":null,"call":1,"return":2,"outcome":"ok","output":1}]}`, 0},
-		{"register", `{"version":2,"model":"register","initial":{"value":"","version":0},"operations":[{"id":1,"function":"get","input":{"key":"x"},"call":1,"return":2,"outcome":"ok","output":{"value":"","version":0,"success":true}}]}`, 0},
-		{"legacy", `{"version":1,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","call":1,"return":2,"outcome":"ok","value":0}]}`, 3},
-		{"unregistered", `{"version":2,"model":"unregistered","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":1,"return":2,"outcome":"ok","output":0}]}`, 3},
-		{"missing input", `{"version":2,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","call":1,"return":2,"outcome":"ok","output":0}]}`, 3},
-		{"unexpected register input field", `{"version":2,"model":"register","initial":{"value":"","version":0},"operations":[{"id":1,"function":"get","input":{"key":"x","typo":1},"call":1,"return":2,"outcome":"ok","output":{"value":"","version":0,"success":true}}]}`, 3},
-		{"missing initial version", `{"version":2,"model":"register","initial":{"value":""},"operations":[{"id":1,"function":"get","input":{"key":"x"},"call":1,"return":2,"outcome":"ok","output":{"value":"","version":0,"success":true}}]}`, 3},
+		{"counter", `{"version":1,"model":"counter","initial":0,"operations":[{"id":1,"function":"increment","input":null,"call":1,"return":2,"outcome":"ok","output":1}]}`, 0},
+		{"register", `{"version":1,"model":"register","initial":{"value":"","version":0},"operations":[{"id":1,"function":"get","input":{"key":"x"},"call":1,"return":2,"outcome":"ok","output":{"value":"","version":0,"success":true}}]}`, 0},
+		{"unregistered", `{"version":1,"model":"unregistered","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":1,"return":2,"outcome":"ok","output":0}]}`, 3},
+		{"missing input", `{"version":1,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","call":1,"return":2,"outcome":"ok","output":0}]}`, 3},
+		{"unexpected register input field", `{"version":1,"model":"register","initial":{"value":"","version":0},"operations":[{"id":1,"function":"get","input":{"key":"x","typo":1},"call":1,"return":2,"outcome":"ok","output":{"value":"","version":0,"success":true}}]}`, 3},
+		{"missing initial version", `{"version":1,"model":"register","initial":{"value":""},"operations":[{"id":1,"function":"get","input":{"key":"x"},"call":1,"return":2,"outcome":"ok","output":{"value":"","version":0,"success":true}}]}`, 3},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -85,7 +84,7 @@ func TestRegisteredAdapterUsesCommonPipeline(t *testing.T) {
 		}, nil
 	}
 	t.Cleanup(func() { delete(modelRegistry, "array") })
-	history := `{"version":2,"model":"array","initial":["before"],"operations":[{"id":1,"function":"replace","input":"maybe","call":1,"return":2,"outcome":"unknown"},{"id":2,"function":"replace","input":"after","call":3,"return":4,"outcome":"ok","output":true}]}`
+	history := `{"version":1,"model":"array","initial":["before"],"operations":[{"id":1,"function":"replace","input":"maybe","call":1,"return":2,"outcome":"unknown"},{"id":2,"function":"replace","input":"after","call":3,"return":4,"outcome":"ok","output":true}]}`
 	var h History
 	if err := decodeJSON([]byte(history), &h); err != nil {
 		t.Fatal(err)
@@ -110,7 +109,7 @@ func TestRegisteredAdapterUsesCommonPipeline(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.Model != "array" || result.Unknown != 1 || result.Version != 2 {
+	if result.Model != "array" || result.Unknown != 1 || result.Version != 1 {
 		t.Fatalf("incorrect generic result: %+v", result)
 	}
 }

@@ -55,7 +55,7 @@ func TestRegisterHistories(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			history := filepath.Join(dir, "input.json")
-			input := `{"version":2,"model":"register","initial":{"value":"","version":0},"operations":[` + tt.ops + `],"faults":[{"index":100,"action":"heal","detail":"all peers"}]}`
+			input := `{"version":1,"model":"register","initial":{"value":"","version":0},"operations":[` + tt.ops + `],"faults":[{"index":100,"action":"heal","detail":"all peers"}]}`
 			if err := os.WriteFile(history, []byte(input), 0600); err != nil {
 				t.Fatal(err)
 			}

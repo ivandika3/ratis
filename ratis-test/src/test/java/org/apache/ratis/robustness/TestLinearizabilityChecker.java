@@ -107,10 +107,10 @@ public class TestLinearizabilityChecker {
   @Test
   @EnabledOnOs({OS.LINUX, OS.MAC})
   public void testResultModelIsComparedToHistoryWithoutKnownModelList() throws Exception {
-    Files.write(directory.resolve("history.json"), "{\"version\":2,\"model\":\"array\"}".getBytes(StandardCharsets.UTF_8));
+    Files.write(directory.resolve("history.json"), "{\"version\":1,\"model\":\"array\"}".getBytes(StandardCharsets.UTF_8));
     final Path executable = directory.resolve("fake-checker");
     for (String model : new String[]{"array", "wrong-model"}) {
-      final String result = "{\"version\":2,\"checker\":\"porcupine/v1.3.1\",\"model\":\"" + model
+      final String result = "{\"version\":1,\"checker\":\"porcupine/v1.3.1\",\"model\":\"" + model
           + "\",\"result\":\"valid\",\"operations\":1,\"unknown\":0,\"durationNanos\":0}";
       final String script = "#!/bin/sh\ncd \"$4\" || exit 3\nprintf valid > verdict.txt\n"
           + "printf '%s' '" + result + "' > result.json\nprintf '[{}]' > normalized.json\nprintf HTML > history.html\n";
