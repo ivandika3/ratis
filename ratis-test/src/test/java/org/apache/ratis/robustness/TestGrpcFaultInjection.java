@@ -26,6 +26,7 @@ import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.grpc.GrpcConfigKeys;
 import org.apache.ratis.grpc.MiniRaftClusterWithGrpc;
 import org.apache.ratis.retry.RetryPolicies;
+import org.apache.ratis.robustness.CounterHistoryAdapter.Operation;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.impl.MiniRaftCluster;
 import org.apache.ratis.statemachine.StateMachine;
@@ -46,7 +47,7 @@ public class TestGrpcFaultInjection extends BaseTest {
 
   @Test
   public void testLostWriteReplyAndDelayedStreamDoNotDuplicateOrReorderWrites() throws Exception {
-    final ClientHistory history = new ClientHistory();
+    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
     final GrpcFaultInjection faults = new GrpcFaultInjection(history);
     final Parameters parameters = new Parameters();
     GrpcConfigKeys.Server.setServicesCustomizer(parameters, faults);
@@ -61,20 +62,20 @@ public class TestGrpcFaultInjection extends BaseTest {
       try (RaftClient client = cluster.createClient(
           RetryPolicies.retryUpToMaximumCountWithFixedSleep(10, HUNDRED_MILLIS))) {
         faults.loseNextWriteReply();
-        assertEquals(1L, history.record(0, client.getId().toString(), "increment", "leader",
+        assertEquals(1L, history.record(0, client.getId().toString(), Operation.INCREMENT, "leader",
             () -> client.async().send(CounterStateMachine.INCREMENT)).get(10, TimeUnit.SECONDS).longValue());
         faults.delayNextReply(200);
-        final CompletableFuture<Long> first = history.record(0, client.getId().toString(), "increment", "leader",
+        final CompletableFuture<Long> first = history.record(0, client.getId().toString(), Operation.INCREMENT, "leader",
             () -> client.async().send(CounterStateMachine.INCREMENT));
-        final CompletableFuture<Long> second = history.record(1, client.getId().toString(), "increment", "leader",
+        final CompletableFuture<Long> second = history.record(1, client.getId().toString(), Operation.INCREMENT, "leader",
             () -> client.async().send(CounterStateMachine.INCREMENT));
         assertEquals(2L, first.get(10, TimeUnit.SECONDS).longValue());
         assertEquals(3L, second.get(10, TimeUnit.SECONDS).longValue());
         faults.delayNextRequest(200);
-        assertEquals(4L, history.record(0, client.getId().toString(), "increment", "leader",
+        assertEquals(4L, history.record(0, client.getId().toString(), Operation.INCREMENT, "leader",
             () -> client.async().send(CounterStateMachine.INCREMENT)).get(10, TimeUnit.SECONDS).longValue());
         assertEquals(3, faults.getInjectedCount());
-        history.record(0, client.getId().toString(), "query", "leader",
+        history.record(0, client.getId().toString(), Operation.QUERY, "leader",
             () -> client.async().sendReadOnly(CounterStateMachine.QUERY)).get(10, TimeUnit.SECONDS);
       }
     } finally {

@@ -22,6 +22,7 @@ import org.apache.ratis.protocol.Message;
 import org.apache.ratis.protocol.RaftClientReply;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.robustness.CounterHistoryAdapter.Operation;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -42,7 +43,7 @@ public class TestLinearizabilityChecker {
   @TempDir
   private Path directory;
 
-  private void record(ClientHistory history, String function, long value) {
+  private void record(ClientHistory<Operation, Long> history, Operation function, long value) {
     history.record(0, "client", function, "s0", () -> CompletableFuture.completedFuture(RaftClientReply.newBuilder()
         .setClientId(ClientId.randomId()).setServerId(RaftPeerId.valueOf("s0")).setGroupId(RaftGroupId.randomId())
         .setSuccess().setMessage(Message.valueOf(Long.toString(value))).build())).join();
@@ -50,8 +51,8 @@ public class TestLinearizabilityChecker {
 
   @Test
   public void testMissingExecutableFailsClearly() throws Exception {
-    final ClientHistory history = new ClientHistory();
-    record(history, "query", 0);
+    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
+    record(history, Operation.QUERY, 0);
     history.write(directory);
     final IOException exception = assertThrows(IOException.class,
         () -> new LinearizabilityChecker(directory.resolve("missing"), 1000).check(directory));
@@ -74,9 +75,9 @@ public class TestLinearizabilityChecker {
   @Test
   @EnabledIfSystemProperty(named = "ratis.robustness.enabled", matches = "true")
   public void testRecordedHistoryAndOfflineReplay() throws Exception {
-    final ClientHistory history = new ClientHistory();
-    record(history, "increment", 1);
-    record(history, "query", 1);
+    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
+    record(history, Operation.INCREMENT, 1);
+    record(history, Operation.QUERY, 1);
     history.write(directory);
     final LinearizabilityChecker checker = LinearizabilityChecker.fromSystemProperties();
     assertEquals(LinearizabilityChecker.Verdict.VALID, checker.check(directory));
@@ -87,9 +88,9 @@ public class TestLinearizabilityChecker {
   @Test
   @EnabledIfSystemProperty(named = "ratis.robustness.enabled", matches = "true")
   public void testStaleReadIsInvalid() throws Exception {
-    final ClientHistory history = new ClientHistory();
-    record(history, "increment", 1);
-    record(history, "query", 0);
+    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
+    record(history, Operation.INCREMENT, 1);
+    record(history, Operation.QUERY, 0);
     history.write(directory);
     assertEquals(LinearizabilityChecker.Verdict.INVALID, LinearizabilityChecker.fromSystemProperties().check(directory));
   }
@@ -103,4 +104,25 @@ public class TestLinearizabilityChecker {
     assertTrue(exception.getMessage().contains("exit 3"), exception.toString());
     assertTrue(Files.exists(directory.resolve("checker-stdout.json")));
   }
+  @Test
+  @EnabledOnOs({OS.LINUX, OS.MAC})
+  public void testResultModelIsComparedToHistoryWithoutKnownModelList() throws Exception {
+    Files.write(directory.resolve("history.json"), "{\"version\":2,\"model\":\"array\"}".getBytes(StandardCharsets.UTF_8));
+    final Path executable = directory.resolve("fake-checker");
+    for (String model : new String[]{"array", "wrong-model"}) {
+      final String result = "{\"version\":2,\"checker\":\"porcupine/v1.3.1\",\"model\":\"" + model
+          + "\",\"result\":\"valid\",\"operations\":1,\"unknown\":0,\"durationNanos\":0}";
+      final String script = "#!/bin/sh\ncd \"$4\" || exit 3\nprintf valid > verdict.txt\n"
+          + "printf '%s' '" + result + "' > result.json\nprintf '[{}]' > normalized.json\nprintf HTML > history.html\n";
+      Files.write(executable, script.getBytes(StandardCharsets.UTF_8));
+      assertTrue(executable.toFile().setExecutable(true));
+      final LinearizabilityChecker checker = new LinearizabilityChecker(executable, 1000);
+      if ("array".equals(model)) {
+        assertEquals(LinearizabilityChecker.Verdict.VALID, checker.check(directory));
+      } else {
+        assertThrows(IOException.class, () -> checker.check(directory));
+      }
+    }
+  }
+
 }

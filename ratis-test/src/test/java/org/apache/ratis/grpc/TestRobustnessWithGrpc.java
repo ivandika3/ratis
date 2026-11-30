@@ -27,6 +27,8 @@ import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.protocol.RaftClientReply;
 import org.apache.ratis.retry.RetryPolicies;
 import org.apache.ratis.robustness.ClientHistory;
+import org.apache.ratis.robustness.CounterHistoryAdapter.Operation;
+import org.apache.ratis.robustness.CounterHistoryAdapter;
 import org.apache.ratis.robustness.CounterStateMachine;
 import org.apache.ratis.robustness.LinearizabilityChecker;
 import org.apache.ratis.server.RaftServer;
@@ -99,9 +101,9 @@ public class TestRobustnessWithGrpc extends BaseTest {
     return cluster.createClient(RetryPolicies.retryUpToMaximumCountWithFixedSleep(4, HUNDRED_MILLIS));
   }
 
-  private static CompletableFuture<Long> send(ClientHistory history, int worker, RaftClient client, boolean write,
+  private static CompletableFuture<Long> send(ClientHistory<Operation, Long> history, int worker, RaftClient client, boolean write,
       RaftPeerId peer) {
-    return history.record(worker, client.getId().toString(), write? "increment" : "query",
+    return history.record(worker, client.getId().toString(), write? Operation.INCREMENT : Operation.QUERY,
         peer == null? "leader" : peer.toString(), () -> write? client.async().send(CounterStateMachine.INCREMENT)
             : client.async().sendReadOnly(CounterStateMachine.QUERY, peer));
   }
@@ -113,7 +115,7 @@ public class TestRobustnessWithGrpc extends BaseTest {
     assertTrue(count >= 10 && count <= 1000, "operations per worker must be between 10 and 1000");
     final Path report = Paths.get(System.getProperty("ratis.robustness.reports", "target/robustness/histories"))
         .resolve(scenario + "-" + type + "-lease" + lease + "-seed" + seed + "-" + UUID.randomUUID());
-    final ClientHistory history = new ClientHistory();
+    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
     history.putMetadata("seed", Long.toString(seed));
     history.putMetadata("scenario", scenario.toString());
     history.putMetadata("readIndex", type.toString());
@@ -156,7 +158,7 @@ public class TestRobustnessWithGrpc extends BaseTest {
     assertEquals(LinearizabilityChecker.Verdict.VALID, checker.check(report), "See robustness report " + report);
   }
 
-  private void exercise(MiniRaftClusterWithGrpc cluster, Scenario scenario, int count, long seed, ClientHistory history)
+  private void exercise(MiniRaftClusterWithGrpc cluster, Scenario scenario, int count, long seed, ClientHistory<Operation, Long> history)
       throws Exception {
     final RaftPeerId leader = RaftTestUtil.waitForLeader(cluster).getId();
     final RaftPeerId follower = cluster.getFollowers().get(0).getId();
@@ -324,7 +326,7 @@ public class TestRobustnessWithGrpc extends BaseTest {
     }
   }
 
-  private void readPeers(MiniRaftCluster cluster, ClientHistory history, RaftPeerId excluded) throws Exception {
+  private void readPeers(MiniRaftCluster cluster, ClientHistory<Operation, Long> history, RaftPeerId excluded) throws Exception {
     for (RaftPeer peer : cluster.getGroup().getPeers()) {
       if (peer.getId().equals(excluded)) {
         continue;
@@ -337,7 +339,7 @@ public class TestRobustnessWithGrpc extends BaseTest {
     }
   }
 
-  private static void changeConfiguration(MiniRaftCluster cluster, ClientHistory history, ExecutorService workers)
+  private static void changeConfiguration(MiniRaftCluster cluster, ClientHistory<Operation, Long> history, ExecutorService workers)
       throws Exception {
     try (RaftClient writer = client(cluster)) {
       final PeerChanges changes = cluster.addNewPeers(2, true);
@@ -371,7 +373,7 @@ public class TestRobustnessWithGrpc extends BaseTest {
     }
   }
 
-  private static long snapshot(MiniRaftCluster cluster, ClientHistory history, RaftPeerId peer) throws Exception {
+  private static long snapshot(MiniRaftCluster cluster, ClientHistory<Operation, Long> history, RaftPeerId peer) throws Exception {
     history.fault("snapshot", peer.toString());
     try (RaftClient client = client(cluster)) {
       final RaftClientReply reply = client.getSnapshotManagementApi(peer).create(true, 10000);

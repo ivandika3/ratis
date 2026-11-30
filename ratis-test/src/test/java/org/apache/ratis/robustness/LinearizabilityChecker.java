@@ -120,16 +120,14 @@ public final class LinearizabilityChecker {
     try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
       final JsonObject result = JsonParser.parseReader(reader).getAsJsonObject();
       if (!result.get("version").getAsJsonPrimitive().isNumber()
-          || result.get("version").getAsBigDecimal().intValueExact() != 1
+          || result.get("version").getAsBigDecimal().intValueExact() != 2
           || !"porcupine/v1.3.1".equals(result.get("checker").getAsString())
-          || !("counter/v1".equals(result.get("model").getAsString())
-              || "register/v1".equals(result.get("model").getAsString()))
           || !expected.equals(result.get("result").getAsString()) || result.has("error")) {
         throw new IllegalArgumentException("Unexpected result version, checker, model or verdict");
       }
       try (Reader history = Files.newBufferedReader(report.resolve("history.json"), StandardCharsets.UTF_8)) {
         final String model = JsonParser.parseReader(history).getAsJsonObject().get("model").getAsString();
-        if (!(model + "/v1").equals(result.get("model").getAsString())) {
+        if (model.isEmpty() || !model.equals(result.get("model").getAsString())) {
           throw new IllegalArgumentException("Checker model differs from recorded history");
         }
       }

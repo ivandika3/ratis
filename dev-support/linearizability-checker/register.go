@@ -19,9 +19,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/anishathalye/porcupine"
 	"math"
 	"sort"
+
+	"github.com/anishathalye/porcupine"
 )
 
 type RegisterInput struct {
@@ -41,46 +42,56 @@ type registerState struct {
 	Version int64
 }
 
-func (op Operation) validate(model string) error {
-	if op.Outcome != "ok" && op.Outcome != "fail" && op.Outcome != "unknown" {
-		return fmt.Errorf("unknown outcome %q", op.Outcome)
+func registerAdapter(initial json.RawMessage) (modelAdapter, error) {
+	var state *struct {
+		Value   *string `json:"value"`
+		Version *int64  `json:"version"`
 	}
-	if model == "counter" {
-		if op.Input != nil || op.Output != nil || (op.Function != "increment" && op.Function != "query") {
-			return fmt.Errorf("unexpected counter operation")
-		}
-		if (op.Outcome == "ok") != (op.Value != nil) || (op.Value != nil && *op.Value < 0) {
-			return fmt.Errorf("only successful counter operations require a nonnegative value")
-		}
-		return nil
+	if err := decodeJSON(initial, &state); err != nil {
+		return modelAdapter{}, err
 	}
-	in := op.Input
-	if in == nil || in.Key == "" || op.Value != nil {
-		return fmt.Errorf("register input requires a key")
+	if state == nil || state.Value == nil || state.Version == nil || *state.Value != "" || *state.Version != 0 {
+		return modelAdapter{}, fmt.Errorf("register initial state requires empty value and version zero")
 	}
-	switch op.Function {
-	case "get":
-		if in.Value != nil || in.Version != nil {
-			return fmt.Errorf("get has no value or precondition")
-		}
-	case "put":
-		if in.Value == nil || in.Version != nil {
-			return fmt.Errorf("put requires a value and no precondition")
-		}
-	case "cas":
-		if in.Value == nil || in.Version == nil || *in.Version < 0 {
-			return fmt.Errorf("cas requires a value and nonnegative version")
-		}
-	default:
-		return fmt.Errorf("unknown register function %q", op.Function)
-	}
-	if (op.Outcome == "ok") != (op.Output != nil) {
-		return fmt.Errorf("only successful operations require an output")
-	}
-	if out := op.Output; out != nil && (out.Value == nil || out.Version == nil || *out.Version < 0 || out.Success == nil) {
-		return fmt.Errorf("output requires value, nonnegative version and success")
-	}
-	return nil
+	return modelAdapter{
+		Model: registerModel(),
+		DecodeInput: func(function string, data json.RawMessage) (interface{}, error) {
+			var in *RegisterInput
+			if err := decodeJSON(data, &in); err != nil {
+				return nil, err
+			}
+			if in == nil || in.Key == "" {
+				return nil, fmt.Errorf("register input requires a key")
+			}
+			switch function {
+			case "get":
+				if in.Value != nil || in.Version != nil {
+					return nil, fmt.Errorf("get has no value or precondition")
+				}
+			case "put":
+				if in.Value == nil || in.Version != nil {
+					return nil, fmt.Errorf("put requires a value and no precondition")
+				}
+			case "cas":
+				if in.Value == nil || in.Version == nil || *in.Version < 0 {
+					return nil, fmt.Errorf("cas requires a value and nonnegative version")
+				}
+			default:
+				return nil, fmt.Errorf("unknown register function %q", function)
+			}
+			return *in, nil
+		},
+		DecodeOutput: func(data json.RawMessage) (interface{}, error) {
+			var out *RegisterOutput
+			if err := decodeJSON(data, &out); err != nil {
+				return nil, err
+			}
+			if out == nil || out.Value == nil || out.Version == nil || *out.Version < 0 || out.Success == nil {
+				return nil, fmt.Errorf("output requires value, nonnegative version and success")
+			}
+			return *out, nil
+		},
+	}, nil
 }
 
 func registerModel() porcupine.Model {
@@ -88,7 +99,7 @@ func registerModel() porcupine.Model {
 		Partition: func(history []porcupine.Operation) [][]porcupine.Operation {
 			byKey := make(map[string][]porcupine.Operation)
 			for _, op := range history {
-				key := op.Input.(RegisterInput).Key
+				key := op.Input.(ModelInput).Value.(RegisterInput).Key
 				byKey[key] = append(byKey[key], op)
 			}
 			keys := make([]string, 0, len(byKey))
@@ -107,11 +118,12 @@ func registerModel() porcupine.Model {
 			if ctx.Err() != nil {
 				return nil
 			}
-			current, in, op := state.(registerState), input.(RegisterInput), output.(Operation)
+			current, request, result := state.(registerState), input.(ModelInput), output.(ModelOutput)
+			in := request.Value.(RegisterInput)
 			next, success := current, true
-			switch op.Function {
+			switch request.Function {
 			case "put", "cas":
-				success = op.Function == "put" || *in.Version == current.Version
+				success = request.Function == "put" || *in.Version == current.Version
 				if success {
 					if current.Version == math.MaxInt64 {
 						return nil
@@ -119,16 +131,16 @@ func registerModel() porcupine.Model {
 					next = registerState{*in.Value, current.Version + 1}
 				}
 			}
-			if op.Outcome == "fail" {
+			if result.Outcome == "fail" {
 				return []interface{}{current}
 			}
-			if op.Outcome == "unknown" {
+			if result.Outcome == "unknown" {
 				if next == current {
 					return []interface{}{current}
 				}
 				return []interface{}{current, next}
 			}
-			out := op.Output
+			out := result.Value.(RegisterOutput)
 			if *out.Success != success || *out.Value != next.Value || *out.Version != next.Version {
 				return nil
 			}
@@ -147,12 +159,7 @@ func registerModel() porcupine.Model {
 			s := state.(registerState)
 			return fmt.Sprintf("%q @ %d", s.Value, s.Version)
 		},
-		DescribeOperation: func(input, output interface{}) string {
-			in, op := input.(RegisterInput), output.(Operation)
-			request, _ := json.Marshal(in)
-			response, _ := json.Marshal(op.Output)
-			return fmt.Sprintf("%s(%s) → %s %s", op.Function, request, op.Outcome, response)
-		},
+		DescribeOperation:         describeOperation,
 		DescribeOperationMetadata: describeOperationMetadata,
 	}
 	return model.ToModel()

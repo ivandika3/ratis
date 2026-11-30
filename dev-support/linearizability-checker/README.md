@@ -18,7 +18,7 @@
 
 # Ratis robustness testing
 
-The robustness suite records concurrent public `RaftClient` calls and checks their complete history against sequential counter and versioned-register models using [Porcupine](https://github.com/anishathalye/porcupine), pinned in `go.mod`. It combines workload generation, cluster disruptions, offline validation and retained reports. All Java helpers are test-only; ordinary Ratis builds do not require Go.
+The robustness suite records concurrent public `RaftClient` calls and checks their complete history against sequential counter and versioned-register models using [Porcupine](https://github.com/anishathalye/porcupine), pinned in `go.mod`. It combines workload generation, cluster disruptions, offline validation and retained reports. All Java helpers are test-only; ordinary Ratis builds do not require Go. A typed `HistoryAdapter<I, O>` defines each Java workload's model name, initial state, operation encoding and reply decoding. `ClientHistory<I, O>` owns Ratis reply metadata and observation ordering without referring to any state-machine implementation.
 
 ## Run
 
@@ -91,7 +91,7 @@ Exit codes are `0` valid, `1` invalid, `2` inconclusive, and `3` malformed input
 
 ## History contract
 
-Version 1 histories contain `version: 1`, `model: "counter"` or `model: "register"`, `initial: 0`, a nonempty `operations` array, optional string-valued `metadata`, and optional `faults`. For registers, `initial: 0` denotes empty values and version zero for every key. Each operation contains:
+Version 2 histories contain `version: 2`, a registered `model` name, model-defined `initial` JSON, a nonempty `operations` array, optional string-valued `metadata`, and optional `faults`. The counter starts with `initial: 0`; registers start with `initial: {"value":"","version":0}`, the default state for each independent key. The previous development format is unsupported and rejected. Use its corresponding Git revision to replay older histories. Each operation contains:
 
 | Field | Meaning |
 | --- | --- |
@@ -101,15 +101,16 @@ Version 1 histories contain `version: 1`, `model: "counter"` or `model: "registe
 | `function` | Counter: `increment` or `query`; register: `get`, `put` or `cas`. |
 | `call`, `return` | Globally unique observation indices from one recorder; return must follow call. Zero return denotes pending. |
 | `outcome` | `ok`, definitely without effect `fail`, or `unknown`. |
-| `value` | Counter only: required for `ok`; nonnegative integer result. |
-| `input` | Register only: required `key`, `value` for Put/CAS, and nonnegative `version` for CAS. |
-| `output` | Register only: required for `ok`; contains string `value`, nonnegative `version`, and boolean `success`. A rejected CAS is `ok` with `success: false`. |
+| `input` | Required model-defined JSON. Counter: `null`. Register: `key`, `value` for Put/CAS, and nonnegative expected `version` for CAS. |
+| `output` | Required only for `ok`, including successful RPCs whose application rejects CAS. Counter: nonnegative integer. Register: string `value`, nonnegative `version`, and boolean `success`. A rejected CAS has `success: false`. |
 | `callNanos`, `returnNanos` | Optional elapsed times from the parent recorder, for diagnosis. They do not determine checker precedence. |
 | `error` | Optional diagnostic detail. |
 
 A fault has a unique positive `index`, nonempty `action`, `detail`, and optional diagnostic `elapsedNanos`. Observation indices order events across all clients and faults; they need not be contiguous. The file is limited to 16 MiB and 10,000 operations. Unknown fields, impossible intervals and duplicate IDs/indices are rejected.
 
-The recorder logs invocation before calling the public API, and completion before exposing the returned future's result to the workload. Internal RPC retries remain one operation. If an application opens a new client or issues another public call after failure, that is a new operation with its own identity. Cancellation is recorded as unknown and cannot be overwritten by a late reply. Malformed successful payloads are harness errors.
+The Go reader validates the common envelope, identities, outcomes and observation order. The explicit registry in `model.go` selects a model adapter, which strictly decodes its own initial state and operation payloads and provides the Porcupine model. Adding a model requires a Java adapter, a Go adapter/model and registry entry, and a workload; it does not require adding model-specific branches to the recorder or normalizer. `result.json` uses version 2 and reports the same model name as the input history.
+
+The recorder snapshots adapter-supplied JSON so subsequent mutation cannot rewrite observations. Adapter methods must be thread-safe. Payload encoding/decoding failures are harness errors. The recorder logs invocation before calling the public API, and completion before exposing the returned future's result to the workload. Internal RPC retries remain one operation. If an application opens a new client or issues another public call after failure, that is a new operation with its own identity. Cancellation is recorded as unknown and cannot be overwritten by a late reply. Malformed successful payloads are harness errors.
 
 A timeout does not establish that a write failed to commit or stopped executing. Normalization extends unknown operations through the observation boundary and the model permits either no effect or one application. An uncertain CAS can update only when its expected version matches; its precondition is never bypassed. The actual timeout event remains in the original history. Do not drop uncertain writes, truncate their execution interval at timeout, or reinterpret checker timeout as success. Do not merge ordinal indices or `System.nanoTime()` values from unrelated recorders/JVMs. Do not partition this single counter by client, peer, term or arbitrary time window.
 

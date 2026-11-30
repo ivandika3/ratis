@@ -43,11 +43,11 @@ type Result struct {
 }
 
 func run(args []string, stdout io.Writer) int {
-	result := Result{Version: 1, Checker: "porcupine/v1.3.1", Model: "counter/v1", Result: "error"}
+	result := Result{Version: 2, Checker: "porcupine/v1.3.1", Result: "error"}
 	flags := flag.NewFlagSet("linearizability-checker", flag.ContinueOnError)
 	var usage bytes.Buffer
 	flags.SetOutput(&usage)
-	history := flags.String("history", "", "version 1 Ratis counter history JSON")
+	history := flags.String("history", "", "version 2 Ratis history JSON")
 	output := flags.String("output", "", "report directory (required)")
 	timeout := flags.Duration("timeout", 10*time.Second, "positive checker time budget")
 	emit := func(code int, err error) int {
@@ -114,7 +114,7 @@ func run(args []string, stdout io.Writer) int {
 	if err := decoder.Decode(new(interface{})); err != io.EOF {
 		return emit(3, fmt.Errorf("expected exactly one history JSON object"))
 	}
-	operations, err := h.normalize()
+	model, operations, err := h.normalize()
 	if err != nil {
 		return emit(3, err)
 	}
@@ -132,11 +132,7 @@ func run(args []string, stdout io.Writer) int {
 	if err := os.WriteFile(filepath.Join(*output, "normalized.json"), normalized, 0644); err != nil {
 		return emit(3, err)
 	}
-	model := counterModel(*h.Initial)
-	if h.Model == "register" {
-		model = registerModel()
-		result.Model = "register/v1"
-	}
+	result.Model = h.Model
 	start := time.Now()
 	verdict, info := porcupine.CheckOperationsVerbose(model, operations, *timeout)
 	result.DurationNanos = time.Since(start).Nanoseconds()

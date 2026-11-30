@@ -22,6 +22,7 @@ import org.apache.ratis.client.RaftClient;
 import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.robustness.CounterHistoryAdapter.Operation;
 import org.apache.ratis.server.RaftServerConfigKeys.Read.ReadIndex.Type;
 import org.apache.ratis.util.JavaUtils;
 import org.junit.jupiter.api.Timeout;
@@ -80,9 +81,9 @@ public class TestRobustnessWithProcesses extends BaseTest {
     run(true, type, lease, false);
   }
 
-  private static CompletableFuture<Long> send(ClientHistory history, int worker, RaftClient client, boolean write,
+  private static CompletableFuture<Long> send(ClientHistory<Operation, Long> history, int worker, RaftClient client, boolean write,
       RaftPeerId peer) {
-    return history.record(worker, client.getId().toString(), write? "increment" : "query",
+    return history.record(worker, client.getId().toString(), write? Operation.INCREMENT : Operation.QUERY,
         peer == null? "leader" : peer.toString(), () -> write? client.async().send(CounterStateMachine.INCREMENT)
             : client.async().sendReadOnly(CounterStateMachine.QUERY, peer));
   }
@@ -95,7 +96,7 @@ public class TestRobustnessWithProcesses extends BaseTest {
     final Path report = Paths.get(System.getProperty("ratis.robustness.reports", "target/robustness/histories"))
         .resolve("PROCESS-" + (pause? "PAUSE" : "CRASH") + "-" + type + "-snapshot" + snapshot
             + "-lease" + lease + "-seed" + seed + "-" + UUID.randomUUID());
-    final ClientHistory history = new ClientHistory();
+    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
     history.putMetadata("seed", Long.toString(seed));
     history.putMetadata("scenario", pause? "process-pause" : "process-crash");
     history.putMetadata("leaderLease", Boolean.toString(lease));
@@ -147,7 +148,7 @@ public class TestRobustnessWithProcesses extends BaseTest {
     assertEquals(LinearizabilityChecker.Verdict.VALID, checker.check(report), "See " + report);
   }
 
-  private RaftPeerId writeUntilReady(ProcessCluster cluster, ClientHistory history, RaftPeerId preferred) throws Exception {
+  private RaftPeerId writeUntilReady(ProcessCluster cluster, ClientHistory<Operation, Long> history, RaftPeerId preferred) throws Exception {
     return JavaUtils.attempt(() -> {
       try (RaftClient client = cluster.client(preferred)) {
         send(history, 10, client, true, null).get(5, TimeUnit.SECONDS);
@@ -156,7 +157,7 @@ public class TestRobustnessWithProcesses extends BaseTest {
     }, 20, HUNDRED_MILLIS, () -> "successful write to process cluster", LOG);
   }
 
-  private void finalReads(ProcessCluster cluster, ClientHistory history) throws Exception {
+  private void finalReads(ProcessCluster cluster, ClientHistory<Operation, Long> history) throws Exception {
     for (RaftPeer peer : cluster.group.getPeers()) {
       JavaUtils.attempt(() -> {
         try (RaftClient client = cluster.client(null)) {
@@ -166,7 +167,7 @@ public class TestRobustnessWithProcesses extends BaseTest {
     }
   }
 
-  private void exercise(ProcessCluster cluster, ClientHistory history, RaftPeerId leader, long seed, int count, boolean pause)
+  private void exercise(ProcessCluster cluster, ClientHistory<Operation, Long> history, RaftPeerId leader, long seed, int count, boolean pause)
       throws Exception {
     final ExecutorService workers = Executors.newFixedThreadPool(3);
     final CountDownLatch issued = new CountDownLatch(3);

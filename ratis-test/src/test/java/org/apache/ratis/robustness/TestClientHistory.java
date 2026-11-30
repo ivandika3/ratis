@@ -19,6 +19,11 @@ package org.apache.ratis.robustness;
 
 import org.apache.ratis.protocol.ClientId;
 import org.apache.ratis.protocol.Message;
+import org.apache.ratis.robustness.CounterHistoryAdapter.Operation;
+import org.apache.ratis.thirdparty.com.google.gson.JsonArray;
+import org.apache.ratis.thirdparty.com.google.gson.JsonElement;
+import org.apache.ratis.thirdparty.com.google.gson.JsonObject;
+import org.apache.ratis.thirdparty.com.google.gson.JsonParser;
 import org.apache.ratis.protocol.RaftClientReply;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftPeerId;
@@ -45,19 +50,19 @@ public class TestClientHistory {
         .setGroupId(RaftGroupId.randomId()).setCallId(42).setSuccess().setMessage(Message.valueOf(value)).build();
   }
 
-  private String save(ClientHistory history) throws IOException {
+  private String save(ClientHistory<?, ?> history) throws IOException {
     history.write(directory);
     return new String(Files.readAllBytes(directory.resolve("history.json")), StandardCharsets.UTF_8);
   }
 
   @Test
   public void testRecordsCompletionBeforeDependentInvocation() throws Exception {
-    final ClientHistory history = new ClientHistory();
+    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
     final CompletableFuture<RaftClientReply> request = new CompletableFuture<>();
-    final CompletableFuture<Long> observed = history.record(0, "client", "increment", "s0", () -> request);
+    final CompletableFuture<Long> observed = history.record(0, "client", Operation.INCREMENT, "s0", () -> request);
     request.complete(reply("1"));
     assertEquals(1L, observed.join().longValue());
-    history.record(1, "other", "query", "s1", () -> CompletableFuture.completedFuture(reply("1"))).join();
+    history.record(1, "other", Operation.QUERY, "s1", () -> CompletableFuture.completedFuture(reply("1"))).join();
     final String json = save(history);
     assertTrue(json.contains("\"call\":1,\"return\":2"), json);
     assertTrue(json.contains("\"call\":3,\"return\":4"), json);
@@ -68,9 +73,9 @@ public class TestClientHistory {
 
   @Test
   public void testPendingAndFailedRequestsRemainUnknown() throws Exception {
-    final ClientHistory history = new ClientHistory();
-    history.record(0, "client", "increment", "s0", CompletableFuture::new);
-    final CompletableFuture<Long> failed = history.record(1, "client", "increment", "s0", () -> {
+    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
+    history.record(0, "client", Operation.INCREMENT, "s0", CompletableFuture::new);
+    final CompletableFuture<Long> failed = history.record(1, "client", Operation.INCREMENT, "s0", () -> {
       throw new IllegalStateException("connection lost");
     });
     assertThrows(CompletionException.class, failed::join);
@@ -83,11 +88,11 @@ public class TestClientHistory {
 
   @Test
   public void testOutOfOrderAsyncCompletionIsPreserved() throws Exception {
-    final ClientHistory history = new ClientHistory();
+    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
     final CompletableFuture<RaftClientReply> first = new CompletableFuture<>();
     final CompletableFuture<RaftClientReply> second = new CompletableFuture<>();
-    final CompletableFuture<Long> firstObserved = history.record(0, "client", "increment", "s0", () -> first);
-    final CompletableFuture<Long> secondObserved = history.record(0, "client", "increment", "s0", () -> second);
+    final CompletableFuture<Long> firstObserved = history.record(0, "client", Operation.INCREMENT, "s0", () -> first);
+    final CompletableFuture<Long> secondObserved = history.record(0, "client", Operation.INCREMENT, "s0", () -> second);
     second.complete(reply("2"));
     first.complete(reply("1"));
     assertEquals(2L, secondObserved.join().longValue());
@@ -99,8 +104,8 @@ public class TestClientHistory {
 
   @Test
   public void testMalformedSuccessfulReplyCannotBecomeUnknown() throws Exception {
-    final ClientHistory history = new ClientHistory();
-    final CompletableFuture<Long> observed = history.record(0, "client", "query", "s0",
+    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
+    final CompletableFuture<Long> observed = history.record(0, "client", Operation.QUERY, "s0",
         () -> CompletableFuture.completedFuture(reply("malformed")));
     assertThrows(CompletionException.class, observed::join);
     final String json = save(history);
@@ -109,9 +114,9 @@ public class TestClientHistory {
 
   @Test
   public void testCancellationRemainsUnknownAfterLateReply() throws Exception {
-    final ClientHistory history = new ClientHistory();
+    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
     final CompletableFuture<RaftClientReply> request = new CompletableFuture<>();
-    final CompletableFuture<Long> observed = history.record(0, "client", "increment", "s0", () -> request);
+    final CompletableFuture<Long> observed = history.record(0, "client", Operation.INCREMENT, "s0", () -> request);
     assertTrue(observed.cancel(false));
     request.complete(reply("1"));
     final String json = save(history);
@@ -121,11 +126,11 @@ public class TestClientHistory {
 
   @Test
   public void testMetadataFaultsAndEscaping() throws Exception {
-    final ClientHistory history = new ClientHistory();
+    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
     history.putMetadata("seed", "123");
     history.putMetadata("message", "quote\"\n\t\\");
     history.fault("isolate", "s0");
-    history.record(0, "client", "query", "s0", () -> CompletableFuture.completedFuture(reply("0"))).join();
+    history.record(0, "client", Operation.QUERY, "s0", () -> CompletableFuture.completedFuture(reply("0"))).join();
     final String json = save(history);
     assertTrue(json.contains("\"seed\":\"123\""), json);
     assertTrue(json.contains("quote\\\"\\n\\t\\\\"), json);
@@ -134,8 +139,9 @@ public class TestClientHistory {
   }
   @Test
   public void testRegisterHistoryPreservesFullResponsesAndElapsedTimes() throws Exception {
-    final ClientHistory history = new ClientHistory("register");
-    final RegisterStateMachine.Reply result = history.recordRegister(0, "client",
+    final ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history =
+        new ClientHistory<>(RegisterHistoryAdapter.INSTANCE);
+    final RegisterStateMachine.Reply result = history.record(0, "client",
         RegisterStateMachine.Request.cas("x", "B", 0), "s0",
         () -> CompletableFuture.completedFuture(reply("{\"value\":\"A\",\"version\":1,\"success\":false}"))).join();
     assertTrue(!result.isSuccess());
@@ -147,6 +153,104 @@ public class TestClientHistory {
     assertTrue(json.contains("\"callNanos\":"), json);
     assertTrue(json.contains("\"returnNanos\":"), json);
     assertTrue(json.contains("\"elapsedNanos\":"), json);
+  }
+
+  @Test
+  public void testUniformHistoryFormat() throws Exception {
+    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
+    history.record(0, "client", Operation.INCREMENT, "s0", () -> CompletableFuture.completedFuture(reply("1"))).join();
+    final String json = save(history);
+    assertTrue(json.contains("\"version\":2"), json);
+    assertTrue(json.contains("\"input\":null"), json);
+    assertTrue(json.contains("\"output\":1"), json);
+  }
+
+  private static class ArrayHistoryAdapter implements HistoryAdapter<JsonObject, String> {
+    private final JsonArray initial = new JsonArray();
+    private final JsonArray output = new JsonArray();
+
+    @Override
+    public String getModel() {
+      return "array";
+    }
+
+    @Override
+    public JsonElement getInitialState() {
+      return initial;
+    }
+
+    @Override
+    public String getFunction(JsonObject request) {
+      return "replace";
+    }
+
+    @Override
+    public JsonElement encodeInput(JsonObject request) {
+      return request;
+    }
+
+    @Override
+    public String decodeReply(Message message) {
+      return message.getContent().toStringUtf8();
+    }
+
+    @Override
+    public JsonElement encodeOutput(String reply) {
+      return output;
+    }
+  }
+
+  @Test
+  public void testOtherAdapterAndMutablePayloadSnapshots() throws Exception {
+    final ArrayHistoryAdapter adapter = new ArrayHistoryAdapter();
+    adapter.initial.add("initial");
+    adapter.output.add("reply");
+    final ClientHistory<JsonObject, String> history = new ClientHistory<>(adapter);
+    adapter.initial.add("later");
+    final JsonObject input = new JsonObject();
+    input.addProperty("key", "original");
+    final CompletableFuture<RaftClientReply> request = new CompletableFuture<>();
+    final CompletableFuture<String> observed = history.record(0, "client", input, "s0", () -> request);
+    input.addProperty("key", "later");
+    request.complete(reply("reply"));
+    assertEquals("reply", observed.join());
+    adapter.output.add("later");
+    final JsonObject json = JsonParser.parseString(save(history)).getAsJsonObject();
+    assertEquals("array", json.get("model").getAsString());
+    assertEquals("[\"initial\"]", json.get("initial").toString());
+    final JsonObject operation = json.getAsJsonArray("operations").get(0).getAsJsonObject();
+    assertEquals("original", operation.getAsJsonObject("input").get("key").getAsString());
+    assertEquals("[\"reply\"]", operation.get("output").toString());
+  }
+
+  @Test
+  public void testOutputEncodingFailureCannotBecomeUnknown() throws Exception {
+    final ArrayHistoryAdapter adapter = new ArrayHistoryAdapter() {
+      @Override
+      public JsonElement encodeOutput(String reply) {
+        throw new IllegalArgumentException("Cannot encode reply");
+      }
+    };
+    final ClientHistory<JsonObject, String> history = new ClientHistory<>(adapter);
+    final CompletableFuture<String> observed = history.record(0, "client", new JsonObject(), "s0",
+        () -> CompletableFuture.completedFuture(reply("reply")));
+    assertThrows(CompletionException.class, observed::join);
+    final JsonObject json = JsonParser.parseString(save(history)).getAsJsonObject();
+    assertEquals("error", json.getAsJsonArray("operations").get(0).getAsJsonObject().get("outcome").getAsString());
+  }
+
+  @Test
+  public void testInvocationIsRecordedBeforeRequestStarts() throws Exception {
+    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
+    history.record(0, "client", Operation.INCREMENT, "s0", () -> {
+      try {
+        final String json = save(history);
+        assertTrue(json.contains("\"call\":1,\"return\":0,\"outcome\":\"unknown\""), json);
+      } catch (IOException e) {
+        throw new java.io.UncheckedIOException(e);
+      }
+      return CompletableFuture.completedFuture(reply("1"));
+    }).join();
   }
 
 }
