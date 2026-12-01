@@ -79,7 +79,7 @@ public class TestReadIndexReply extends BaseTest {
         follower.server.changeToFollowerAndPersistMetadata(2, true, Op.REQUEST_VOTE).join();
       }
       try {
-        follower.reply.complete(follower.reply(TermIndex.valueOf(1, 2)));
+        follower.reply.complete(follower.reply(1L));
         Assertions.assertEquals(2, follower.server.getRaftLog().getLastCommittedIndex());
         Assertions.assertTrue(applying.await(10, TimeUnit.SECONDS));
         Assertions.assertFalse(read.isDone(), "the read must still wait for state-machine application");
@@ -92,19 +92,16 @@ public class TestReadIndexReply extends BaseTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"absent", "term mismatch", "index mismatch", "missing entry"})
+  @ValueSource(strings = {"absent", "term mismatch", "missing entry"})
   public void testUnverifiableReplyWaitsForAppendEntries(String reason) throws Exception {
     try (Follower follower = new Follower()) {
-      TermIndex committed = TermIndex.valueOf(1, 2);
+      Long readIndexTerm = 1L;
       switch (reason) {
         case "absent":
-          committed = null;
+          readIndexTerm = null;
           break;
         case "term mismatch":
-          committed = TermIndex.valueOf(2, 2);
-          break;
-        case "index mismatch":
-          committed = TermIndex.valueOf(1, 1);
+          readIndexTerm = 2L;
           break;
         case "missing entry":
           follower.server.getRaftLog().truncate(2).join();
@@ -113,7 +110,7 @@ public class TestReadIndexReply extends BaseTest {
           throw new AssertionError(reason);
       }
       final CompletableFuture<Message> read = follower.read();
-      follower.reply.complete(follower.reply(committed));
+      follower.reply.complete(follower.reply(readIndexTerm));
       Assertions.assertEquals(0, follower.server.getRaftLog().getLastCommittedIndex());
       Assertions.assertFalse(read.isDone());
       // Normal replication remains sufficient, including when the response came from an old leader version.
@@ -128,7 +125,7 @@ public class TestReadIndexReply extends BaseTest {
       final CompletableFuture<Message> read = follower.read();
       follower.server.getSnapshotInstallationHandler().setInProgressInstallSnapshotIndex(10);
       try {
-        follower.reply.complete(follower.reply(TermIndex.valueOf(1, 2)));
+        follower.reply.complete(follower.reply(1L));
         Assertions.assertEquals(0, follower.server.getRaftLog().getLastCommittedIndex());
         Assertions.assertTrue(read.isCompletedExceptionally());
       } finally {
@@ -142,7 +139,7 @@ public class TestReadIndexReply extends BaseTest {
     try (Follower follower = new Follower()) {
       final CompletableFuture<Message> read = follower.read();
       Assertions.assertTrue(follower.server.pause());
-      follower.reply.complete(follower.reply(TermIndex.valueOf(1, 2)));
+      follower.reply.complete(follower.reply(1L));
       Assertions.assertEquals(0, follower.server.getRaftLog().getLastCommittedIndex());
       Assertions.assertFalse(read.isDone());
       Assertions.assertTrue(follower.server.resume());
@@ -196,9 +193,9 @@ public class TestReadIndexReply extends BaseTest {
       return server.readOnlyAsync(ClientId.randomId(), ReadRequestTypeProto.getDefaultInstance(), QUERY);
     }
 
-    ReadIndexReplyProto reply(TermIndex committed) {
+    ReadIndexReplyProto reply(Long readIndexTerm) {
       return ServerProtoUtils.toReadIndexReplyProto(FOLLOWER, RaftGroupMemberId.valueOf(LEADER, groupId),
-          true, 2, committed);
+          true, 2, readIndexTerm);
     }
 
     void append(List<LogEntryProto> entries, long commitIndex, TermIndex previous) throws Exception {

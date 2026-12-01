@@ -143,13 +143,13 @@ class ReadRequestHandler {
   }
 
   private void updateCommitIndex(ReadIndexReplyProto reply) {
-    if (!reply.hasCommitted() || reply.getCommitted().getIndex() != reply.getReadIndex()) {
+    if (!reply.hasReadIndexTerm()) {
       return;
     }
     synchronized (server) {
       if (server.getInfo().getLifeCycleState() == LifeCycle.State.RUNNING
           && getReadExceptionIfInstallingSnapshot("update commit index") == null
-          && state.updateCommitIndex(TermIndex.valueOf(reply.getCommitted()))) {
+          && state.updateCommitIndex(TermIndex.valueOf(reply.getReadIndexTerm(), reply.getReadIndex()))) {
         server.updateCommitInfoCache();
       }
     }
@@ -163,7 +163,7 @@ class ReadRequestHandler {
       final RaftLog log = state.getLog();
       final TermIndex committed = index >= RaftLog.LEAST_VALID_LOG_INDEX && index <= log.getLastCommittedIndex()
           ? log.getTermIndex(index) : null;
-      return toReadIndexReplyProto(peerId, getMemberId(), true, index, committed);
+      return toReadIndexReplyProto(peerId, getMemberId(), true, index, committed != null ? committed.getTerm() : null);
     }
   }
 

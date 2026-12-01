@@ -126,12 +126,12 @@ final class ServerProtoUtils {
   }
 
   static ReadIndexReplyProto toReadIndexReplyProto(
-      RaftPeerId requestorId, RaftGroupMemberId replyId, boolean success, long index, TermIndex committed) {
+      RaftPeerId requestorId, RaftGroupMemberId replyId, boolean success, long index, Long readIndexTerm) {
     final ReadIndexReplyProto.Builder builder = ReadIndexReplyProto.newBuilder()
         .setServerReply(toRaftRpcReplyProtoBuilder(requestorId, replyId, success))
         .setReadIndex(index);
-    if (committed != null) {
-      builder.setCommitted(committed.toProto());
+    if (readIndexTerm != null) {
+      builder.setReadIndexTerm(readIndexTerm);
     }
     return builder.build();
   }
