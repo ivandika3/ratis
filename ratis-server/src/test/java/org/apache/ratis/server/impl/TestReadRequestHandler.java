@@ -76,16 +76,17 @@ public class TestReadRequestHandler extends BaseTest {
     final ReadIndexReplyProto reply = handler.readIndexAsync(request).get(10, TimeUnit.SECONDS);
     Assertions.assertTrue(reply.getServerReply().getSuccess());
     Assertions.assertEquals(10, reply.getReadIndex());
-    Assertions.assertEquals(TermIndex.valueOf(5, 10).toProto(), reply.getCommitted());
+    Assertions.assertTrue(reply.hasReadIndexTerm());
+    Assertions.assertEquals(5, reply.getReadIndexTerm());
     Mockito.verify(appender, Mockito.never()).triggerHeartbeat();
 
     // A read-after-write index can be ahead of commitment; it must not be advertised as committed.
     Mockito.when(log.getLastCommittedIndex()).thenReturn(9L);
-    Assertions.assertFalse(handler.readIndexAsync(request).get(10, TimeUnit.SECONDS).hasCommitted());
+    Assertions.assertFalse(handler.readIndexAsync(request).get(10, TimeUnit.SECONDS).hasReadIndexTerm());
     // A committed entry may already have been purged. Keep the read index without a commit hint.
     Mockito.when(log.getLastCommittedIndex()).thenReturn(11L);
     Mockito.when(log.getTermIndex(10)).thenReturn(null);
-    Assertions.assertFalse(handler.readIndexAsync(request).get(10, TimeUnit.SECONDS).hasCommitted());
+    Assertions.assertFalse(handler.readIndexAsync(request).get(10, TimeUnit.SECONDS).hasReadIndexTerm());
     Mockito.verify(appender, Mockito.never()).triggerHeartbeat();
   }
 }
