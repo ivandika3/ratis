@@ -55,6 +55,7 @@ import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -182,8 +183,13 @@ class SegmentedRaftLogWorker {
   /** the index of the last entry that has been written */
   private long lastWrittenIndex;
   private TermIndex lastWrittenTermIndex;
-  /** The endpoint of a prefix whose log and state-machine data flush have both completed. */
-  private volatile TermIndex flushedTermIndex;
+  /**
+   * Flush results for the current log. Replaced under the log write lock on truncation or snapshot installation.
+   * Each queued write retains its reference so that old flush callbacks cannot certify a later log.
+   */
+  private volatile AtomicReference<TermIndex> flushedTermIndex = new AtomicReference<>();
+  /** The flush results associated with the last written entry. Accessed only by the worker thread. */
+  private AtomicReference<TermIndex> lastWrittenFlushedTermIndex = flushedTermIndex;
   private volatile int flushBatchSize = 0;
   /** the largest index of the entry that has been flushed */
   private final RaftLogIndex flushIndex = new RaftLogIndex("flushIndex", 0);
@@ -263,7 +269,7 @@ class SegmentedRaftLogWorker {
     LOG.trace("{} start(latestIndex={}, openSegmentFile={})", name, latestIndex, openSegmentFile);
     setLastWrittenIndex(latestIndex, "start");
     lastWrittenTermIndex = latestTermIndex;
-    flushedTermIndex = latestTermIndex;
+    flushedTermIndex.set(latestTermIndex);
     safeCacheEvictIndex.setUnconditionally(evictIndex, infoIndexChange);
     if (openSegmentFile != null) {
       Preconditions.assertTrue(openSegmentFile.exists());
@@ -292,7 +298,7 @@ class SegmentedRaftLogWorker {
   void syncWithSnapshot(long lastSnapshotIndex) {
     queue.clear();
     setLastWrittenIndex(lastSnapshotIndex, "syncWithSnapshot");
-    flushedTermIndex = null;
+    flushedTermIndex = new AtomicReference<>();
     safeCacheEvictIndex.setUnconditionally(lastSnapshotIndex, infoIndexChange);
     pendingFlushNum = 0;
   }
@@ -422,7 +428,7 @@ class SegmentedRaftLogWorker {
           if (!stateMachineDataPolicy.isSync()) {
             IOUtils.getFromFuture(f, () -> this + "-flushStateMachineData");
           }
-          flushedTermIndex = lastWrittenTermIndex;
+          lastWrittenFlushedTermIndex.set(lastWrittenTermIndex);
           updateFlushedIndexIncreasingly();
         }
       }
@@ -432,20 +438,22 @@ class SegmentedRaftLogWorker {
   private void unsafeFlushOutStream(CompletableFuture<Void> stateMachineFlush) throws IOException {
     final Timekeeper.Context logSyncTimerContext = raftLogMetrics.getSyncTimer().time();
     final TermIndex scheduled = lastWrittenTermIndex;
+    final AtomicReference<TermIndex> flushed = lastWrittenFlushedTermIndex;
     out.asyncFlush(flushExecutor).whenComplete((v, e) -> logSyncTimerContext.stop())
-        .thenCombine(stateMachineFlush, (v, sm) -> v).thenRun(() -> flushedTermIndex = scheduled);
+        .thenCombine(stateMachineFlush, (v, sm) -> v).thenRun(() -> flushed.set(scheduled));
   }
 
   private void asyncFlushOutStream(CompletableFuture<Void> stateMachineFlush) throws IOException {
     final long scheduledFlushIndex = lastWrittenIndex;
     final TermIndex scheduled = lastWrittenTermIndex;
+    final AtomicReference<TermIndex> flushed = lastWrittenFlushedTermIndex;
     final Timekeeper.Context logSyncTimerContext = raftLogMetrics.getSyncTimer().time();
     out.asyncFlush(flushExecutor)
         .thenCombine(stateMachineFlush, (async, sm) -> async)
         .whenComplete((v, e) -> {
           logSyncTimerContext.stop();
           if (e == null) {
-            flushedTermIndex = scheduled;
+            flushed.set(scheduled);
             updateFlushedIndexIncreasingly(scheduledFlushIndex);
           } else {
             LOG.error("{} Failed asyncFlush", this, e);
@@ -499,6 +507,7 @@ class SegmentedRaftLogWorker {
 
   Task truncate(TruncationSegments ts, long index) {
     LOG.info("{}: Truncating segments {}, start index {}", name, ts, index);
+    flushedTermIndex = new AtomicReference<>();
     return addIOTask(new TruncateLog(ts, index));
   }
 
@@ -540,11 +549,13 @@ class SegmentedRaftLogWorker {
 
   private class WriteLog extends Task {
     private final LogEntryProto entry;
+    private final AtomicReference<TermIndex> flushedTermIndex;
     private final CompletableFuture<?> stateMachineFuture;
     private final CompletableFuture<Long> combined;
 
     WriteLog(LogEntryProto entry, TransactionContext context) {
       this.entry = LogProtoUtils.removeStateMachineData(entry);
+      this.flushedTermIndex = SegmentedRaftLogWorker.this.flushedTermIndex;
       if (this.entry == entry) {
         final StateMachineLogEntryProto proto = entry.hasStateMachineLogEntry()? entry.getStateMachineLogEntry(): null;
         if (stateMachine != null && proto != null && proto.getType() == StateMachineLogEntryProto.Type.DATASTREAM) {
@@ -603,6 +614,7 @@ class SegmentedRaftLogWorker {
       out.write(entry);
       lastWrittenIndex = entry.getIndex();
       lastWrittenTermIndex = TermIndex.valueOf(entry);
+      lastWrittenFlushedTermIndex = flushedTermIndex;
       pendingFlushNum++;
       flushIfNecessary();
     }
@@ -783,7 +795,7 @@ class SegmentedRaftLogWorker {
   }
 
   TermIndex getFlushedTermIndex() {
-    return flushedTermIndex;
+    return flushedTermIndex.get();
   }
 
   long getSafeCacheEvictIndex() {
