@@ -45,7 +45,7 @@ def verify(directory, stress):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reports", type=Path, default=Path("ratis-test/target/surefire-reports"))
+    parser.add_argument("--reports", type=Path, default=Path("ratis-robustness/target/surefire-reports"))
     parser.add_argument("--mode", choices=("bounded", "stress"), default="bounded")
     args = parser.parse_args()
     try:

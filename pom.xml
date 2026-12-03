@@ -1030,6 +1030,9 @@
 
     <profile>
       <id>robustness-tests</id>
+      <modules>
+        <module>ratis-robustness</module>
+      </modules>
       <properties>
         <ratis.robustness.checker>${maven.multiModuleProjectDirectory}/target/robustness/linearizability-checker</ratis.robustness.checker>
         <ratis.robustness.reports>${maven.multiModuleProjectDirectory}/target/robustness/histories</ratis.robustness.reports>

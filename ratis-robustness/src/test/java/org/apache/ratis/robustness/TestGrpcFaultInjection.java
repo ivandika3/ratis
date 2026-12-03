@@ -17,6 +17,8 @@
  */
 package org.apache.ratis.robustness;
 
+import org.apache.ratis.examples.counter.CounterCommand;
+import org.apache.ratis.examples.counter.server.CounterStateMachine;
 import org.apache.ratis.BaseTest;
 import org.apache.ratis.RaftTestUtil;
 import org.apache.ratis.client.RaftClient;
@@ -63,20 +65,20 @@ public class TestGrpcFaultInjection extends BaseTest {
           RetryPolicies.retryUpToMaximumCountWithFixedSleep(10, HUNDRED_MILLIS))) {
         faults.loseNextWriteReply();
         assertEquals(1L, history.record(0, client.getId().toString(), Operation.INCREMENT, "leader",
-            () -> client.async().send(CounterStateMachine.INCREMENT)).get(10, TimeUnit.SECONDS).longValue());
+            () -> client.async().send(CounterCommand.INCREMENT.getMessage())).get(10, TimeUnit.SECONDS).longValue());
         faults.delayNextReply(200);
         final CompletableFuture<Long> first = history.record(0, client.getId().toString(), Operation.INCREMENT, "leader",
-            () -> client.async().send(CounterStateMachine.INCREMENT));
+            () -> client.async().send(CounterCommand.INCREMENT.getMessage()));
         final CompletableFuture<Long> second = history.record(1, client.getId().toString(), Operation.INCREMENT, "leader",
-            () -> client.async().send(CounterStateMachine.INCREMENT));
+            () -> client.async().send(CounterCommand.INCREMENT.getMessage()));
         assertEquals(2L, first.get(10, TimeUnit.SECONDS).longValue());
         assertEquals(3L, second.get(10, TimeUnit.SECONDS).longValue());
         faults.delayNextRequest(200);
         assertEquals(4L, history.record(0, client.getId().toString(), Operation.INCREMENT, "leader",
-            () -> client.async().send(CounterStateMachine.INCREMENT)).get(10, TimeUnit.SECONDS).longValue());
+            () -> client.async().send(CounterCommand.INCREMENT.getMessage())).get(10, TimeUnit.SECONDS).longValue());
         assertEquals(3, faults.getInjectedCount());
         history.record(0, client.getId().toString(), Operation.QUERY, "leader",
-            () -> client.async().sendReadOnly(CounterStateMachine.QUERY)).get(10, TimeUnit.SECONDS);
+            () -> client.async().sendReadOnly(CounterCommand.GET.getMessage())).get(10, TimeUnit.SECONDS);
       }
     } finally {
       faults.clear();

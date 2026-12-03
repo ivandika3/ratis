@@ -48,7 +48,7 @@ public final class LinearizabilityChecker {
   public static LinearizabilityChecker fromSystemProperties() throws IOException {
     final String executable = System.getProperty("ratis.robustness.checker");
     if (executable == null || executable.isEmpty()) {
-      throw new IOException("Set ratis.robustness.checker to the offline checker executable; see dev-support/linearizability-checker");
+      throw new IOException("Set ratis.robustness.checker to the offline checker executable; see ratis-robustness/README.md");
     }
     final LinearizabilityChecker checker = new LinearizabilityChecker(Paths.get(executable),
         Long.getLong("ratis.robustness.checker.timeout.ms", 10000));

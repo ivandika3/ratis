@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -46,8 +47,18 @@ public class TestClientHistory {
   private Path directory;
 
   private static RaftClientReply reply(String value) {
+    return reply(Message.valueOf(value));
+  }
+
+  private static RaftClientReply reply(int value) {
+    final ByteBuffer bytes = ByteBuffer.allocate(Integer.BYTES).putInt(value);
+    bytes.flip();
+    return reply(Message.valueOf(bytes));
+  }
+
+  private static RaftClientReply reply(Message value) {
     return RaftClientReply.newBuilder().setClientId(ClientId.randomId()).setServerId(RaftPeerId.valueOf("s0"))
-        .setGroupId(RaftGroupId.randomId()).setCallId(42).setSuccess().setMessage(Message.valueOf(value)).build();
+        .setGroupId(RaftGroupId.randomId()).setCallId(42).setSuccess().setMessage(value).build();
   }
 
   private String save(ClientHistory<?, ?> history) throws IOException {
@@ -56,13 +67,24 @@ public class TestClientHistory {
   }
 
   @Test
+  public void testCounterAdapterValidatesBinaryReplies() {
+    final CounterHistoryAdapter adapter = CounterHistoryAdapter.INSTANCE;
+    assertEquals(Long.valueOf(0), adapter.decodeReply(reply(0).getMessage()));
+    assertEquals(Long.valueOf(Integer.MAX_VALUE), adapter.decodeReply(reply(Integer.MAX_VALUE).getMessage()));
+    assertThrows(IllegalArgumentException.class, () -> adapter.decodeReply(reply(-1).getMessage()));
+    assertThrows(IllegalArgumentException.class, () -> adapter.decodeReply(Message.EMPTY));
+    assertThrows(IllegalArgumentException.class, () -> adapter.decodeReply(Message.valueOf("123")));
+    assertThrows(IllegalArgumentException.class, () -> adapter.decodeReply(Message.valueOf("12345")));
+  }
+
+  @Test
   public void testRecordsCompletionBeforeDependentInvocation() throws Exception {
     final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
     final CompletableFuture<RaftClientReply> request = new CompletableFuture<>();
     final CompletableFuture<Long> observed = history.record(0, "client", Operation.INCREMENT, "s0", () -> request);
-    request.complete(reply("1"));
+    request.complete(reply(1));
     assertEquals(1L, observed.join().longValue());
-    history.record(1, "other", Operation.QUERY, "s1", () -> CompletableFuture.completedFuture(reply("1"))).join();
+    history.record(1, "other", Operation.QUERY, "s1", () -> CompletableFuture.completedFuture(reply(1))).join();
     final String json = save(history);
     assertTrue(json.contains("\"call\":1,\"return\":2"), json);
     assertTrue(json.contains("\"call\":3,\"return\":4"), json);
@@ -93,8 +115,8 @@ public class TestClientHistory {
     final CompletableFuture<RaftClientReply> second = new CompletableFuture<>();
     final CompletableFuture<Long> firstObserved = history.record(0, "client", Operation.INCREMENT, "s0", () -> first);
     final CompletableFuture<Long> secondObserved = history.record(0, "client", Operation.INCREMENT, "s0", () -> second);
-    second.complete(reply("2"));
-    first.complete(reply("1"));
+    second.complete(reply(2));
+    first.complete(reply(1));
     assertEquals(2L, secondObserved.join().longValue());
     assertEquals(1L, firstObserved.join().longValue());
     final String json = save(history);
@@ -118,7 +140,7 @@ public class TestClientHistory {
     final CompletableFuture<RaftClientReply> request = new CompletableFuture<>();
     final CompletableFuture<Long> observed = history.record(0, "client", Operation.INCREMENT, "s0", () -> request);
     assertTrue(observed.cancel(false));
-    request.complete(reply("1"));
+    request.complete(reply(1));
     final String json = save(history);
     assertTrue(json.contains("\"call\":1,\"return\":2,\"outcome\":\"unknown\""), json);
     assertEquals(0, history.countSuccessful("increment"));
@@ -130,7 +152,7 @@ public class TestClientHistory {
     history.putMetadata("seed", "123");
     history.putMetadata("message", "quote\"\n\t\\");
     history.fault("isolate", "s0");
-    history.record(0, "client", Operation.QUERY, "s0", () -> CompletableFuture.completedFuture(reply("0"))).join();
+    history.record(0, "client", Operation.QUERY, "s0", () -> CompletableFuture.completedFuture(reply(0))).join();
     final String json = save(history);
     assertTrue(json.contains("\"seed\":\"123\""), json);
     assertTrue(json.contains("quote\\\"\\n\\t\\\\"), json);
@@ -158,7 +180,7 @@ public class TestClientHistory {
   @Test
   public void testUniformHistoryFormat() throws Exception {
     final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
-    history.record(0, "client", Operation.INCREMENT, "s0", () -> CompletableFuture.completedFuture(reply("1"))).join();
+    history.record(0, "client", Operation.INCREMENT, "s0", () -> CompletableFuture.completedFuture(reply(1))).join();
     final String json = save(history);
     assertTrue(json.contains("\"version\":1"), json);
     assertTrue(json.contains("\"input\":null"), json);
@@ -249,7 +271,7 @@ public class TestClientHistory {
       } catch (IOException e) {
         throw new java.io.UncheckedIOException(e);
       }
-      return CompletableFuture.completedFuture(reply("1"));
+      return CompletableFuture.completedFuture(reply(1));
     }).join();
   }
 
