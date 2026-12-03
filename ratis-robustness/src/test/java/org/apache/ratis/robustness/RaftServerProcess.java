@@ -17,6 +17,7 @@
  */
 package org.apache.ratis.robustness;
 
+import org.apache.ratis.examples.counter.server.CounterStateMachine;
 import org.apache.ratis.RaftConfigKeys;
 import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.grpc.GrpcConfigKeys;

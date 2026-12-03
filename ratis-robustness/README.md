@@ -18,7 +18,16 @@
 
 # Ratis robustness testing
 
-The robustness suite records concurrent public `RaftClient` calls and checks their complete history against sequential counter and versioned-register models using [Porcupine](https://github.com/anishathalye/porcupine), pinned in `go.mod`. It combines workload generation, cluster disruptions, offline validation and retained reports. All Java helpers are test-only; ordinary Ratis builds do not require Go. A typed `HistoryAdapter<I, O>` defines each Java workload's model name, initial state, operation encoding and reply decoding. `ClientHistory<I, O>` owns Ratis reply metadata and observation ordering without referring to any state-machine implementation.
+The robustness suite records concurrent public `RaftClient` calls and checks their complete history against sequential counter and versioned-register models using [Porcupine](https://github.com/anishathalye/porcupine), pinned in [`go.mod`](src/test/go/go.mod). It combines workload generation, cluster disruptions, offline validation and retained reports. The optional `ratis-robustness` module is included only by the `robustness-tests` Maven profile. All Java helpers are test-only; ordinary Ratis builds do not compile the module or require Go. A typed `HistoryAdapter<I, O>` defines each Java workload's model name, initial state, operation encoding and reply decoding. `ClientHistory<I, O>` owns Ratis reply metadata and observation ordering without referring to any state-machine implementation.
+
+## Layout
+
+- `src/test/java`: workloads, client history recording, fault injection, process orchestration and Java-to-checker bridge.
+- `src/test/go`: independently runnable Porcupine checker, sequential models and replay tests.
+- `src/test/python`: required-execution result guard and its tests.
+- `docs`: original integration research and course comparison.
+
+The module depends on the example application and existing common/server/gRPC test jars. No other module depends on the robustness harness.
 
 ## Run
 
@@ -41,17 +50,19 @@ Additional arguments are passed to Maven, including `-s FILE` for a custom Maven
 To run the Java profile directly after building the checker:
 
 ```bash
-go -C dev-support/linearizability-checker build -o "$PWD/target/robustness/linearizability-checker" .
-mvn -pl ratis-test -am -Probustness-tests test
+go -C ratis-robustness/src/test/go build -o "$PWD/target/robustness/linearizability-checker" .
+mvn -pl ratis-robustness -am -Probustness-tests test
 ```
 
 `ratis.robustness.checker` overrides the executable, `ratis.robustness.reports` overrides the histories directory, and `ratis.robustness.checker.timeout.ms` selects a checker budget between 1 ms and 10 minutes (default 10 seconds). The Java adapter defaults the Go subprocess's `GOMEMLIMIT` to a 256 MiB garbage-collector memory target; an existing environment setting takes precedence. This is a soft target, alongside the input and time limits. The profile selects only robustness and adapter tests, also when building upstream modules with `-am`. Normal test profiles do not enable cluster robustness tests. The dedicated CI workflow runs the bounded suite on pull-request updates and default-branch pushes. Other branches can use manual dispatch. It uses the recorded GitHub run ID as the default workload seed.
 
 ## Coverage
 
+Counter workloads use the example `org.apache.ratis.examples.counter.server.CounterStateMachine` directly, with `CounterCommand.INCREMENT`/`GET` requests and four-byte integer replies decoded by `CounterHistoryAdapter`. Its existing wire and snapshot formats are preserved. The checker models nonnegative increments; the bounded workload stays within the example counter's integer range.
+
 The 48-case counter mini-cluster suite runs concurrent increments and leader/follower reads across all combinations of `COMMIT_INDEX`, `APPLIED_INDEX`, `REPLIED_INDEX`, and enabled/disabled leader leases. Fault cases cover leader and follower isolation, quorum loss, leader stop/restart, local snapshot recovery, remote snapshot installation after log purge, and membership growth from three to five voters. It requires successful reads and writes while a quorum survives and after recovery. Quorum-loss tests instead require an uncertain/failed write before restoring communication. Mini-cluster `killServer()` is a graceful close.
 
-The 18-case process suite uses the counter fixture and covers all three read-index types and both lease settings. Crash cases independently select log-only or snapshot recovery. It uses three child JVMs with independent durable storage and keeps the recorder in the parent. It terminates a leader forcibly, recovers it, then terminates and recovers all servers. It covers log recovery and snapshot recovery, verifying the loaded snapshot index in each recovered child. On Linux/macOS it also suspends a leader with `SIGSTOP`, commits a write on a replacement leader, and reads the resumed former leader with leases enabled and disabled. Cleanup always terminates the child JVMs. The Java sources remain compatible with the project's Java 8 baseline.
+The 18-case process suite uses the example counter and covers all three read-index types and both lease settings. Crash cases independently select log-only or snapshot recovery. It uses three child JVMs with independent durable storage and keeps the recorder in the parent. It terminates a leader forcibly, recovers it, then terminates and recovers all servers. It covers log recovery and snapshot recovery, verifying the loaded snapshot index in each recovered child. On Linux/macOS it also suspends a leader with `SIGSTOP`, commits a write on a replacement leader, and reads the resumed former leader with leases enabled and disabled. Cleanup always terminates the child JVMs. The Java sources remain compatible with the project's Java 8 baseline.
 
 The counter is initially zero: `increment` returns the new value and `query` returns the current value. The register fixture has independent keys, each initially value `""`, version `0`:
 
@@ -116,7 +127,7 @@ A timeout does not establish that a write failed to commit or stopped executing.
 
 ## CI and longer stress runs
 
-The [robustness workflow](../../.github/workflows/robustness.yaml) uses one runner per run. Bounded checks have a 10-minute job timeout and run on PR updates and default-branch pushes; superseded PR runs are canceled. Feature-branch pushes do not duplicate the PR checker job. Normal workflow path filters still skip documentation-only changes.
+The [robustness workflow](../.github/workflows/robustness.yaml) uses one runner per run. Bounded checks have a 10-minute job timeout and run on PR updates and default-branch pushes; superseded PR runs are canceled. Feature-branch pushes do not duplicate the PR checker job. Normal workflow path filters still skip documentation-only changes.
 
 Nightly stress is **disabled by default**. To enable it, set the repository Actions variable `RATIS_ROBUSTNESS_NIGHTLY_ENABLED` to the exact string `true`. Unset it or set it to `false` to disable it without a code change. The schedule is 18:37 UTC and becomes active only after the workflow reaches the default branch. Disabled scheduled jobs allocate no runner. Manual stress remains available regardless of this variable.
 
@@ -136,10 +147,10 @@ Register workload controls are `ratis.robustness.workers` (2–20), `ratis.robus
 ## Development
 
 ```bash
-cd dev-support/linearizability-checker
+cd ratis-robustness/src/test/go
 go test -race ./...
 ```
 
 The adapter corpus includes ABA rejection/acceptance, incorrect register versions and CAS rejection payloads, independent keys, legal overlaps, stale reads, contradictory read ordering, duplicate increment results, pending/uncertain writes, execution after caller timeout, definitely failed writes, malformed inputs, reporting failures and checker cancellation. Java tests cover completion ordering, pending calls, cancellation with late replies, metadata escaping, malformed successful payloads, tool errors, invalid histories and replay. The Python result-guard tests reject absent or partially skipped campaigns, failed cases and omitted test methods.
 
-The design/research background is in [the integration plan](../linearizability-checker-plan.md). Porcupine is MIT-licensed; the Ratis adapter is Apache-2.0. The runner includes Ratis, Porcupine and Go license notices with its generated checker/report artifacts. Retain those notices when redistributing the binary.
+The design/research background is in [the integration plan](docs/linearizability-checker-plan.md). Porcupine is MIT-licensed; the Ratis adapter is Apache-2.0. The runner includes Ratis, Porcupine and Go license notices with its generated checker/report artifacts. Retain those notices when redistributing the binary.

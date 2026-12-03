@@ -30,6 +30,7 @@ import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,10 +44,12 @@ public class TestLinearizabilityChecker {
   @TempDir
   private Path directory;
 
-  private void record(ClientHistory<Operation, Long> history, Operation function, long value) {
+  private void record(ClientHistory<Operation, Long> history, Operation function, int value) {
+    final ByteBuffer bytes = ByteBuffer.allocate(Integer.BYTES).putInt(value);
+    bytes.flip();
     history.record(0, "client", function, "s0", () -> CompletableFuture.completedFuture(RaftClientReply.newBuilder()
         .setClientId(ClientId.randomId()).setServerId(RaftPeerId.valueOf("s0")).setGroupId(RaftGroupId.randomId())
-        .setSuccess().setMessage(Message.valueOf(Long.toString(value))).build())).join();
+        .setSuccess().setMessage(Message.valueOf(bytes)).build())).join();
   }
 
   @Test

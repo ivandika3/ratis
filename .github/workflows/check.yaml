@@ -179,7 +179,7 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version: stable
-          cache-dependency-path: dev-support/linearizability-checker/go.sum
+          cache-dependency-path: ratis-robustness/src/test/go/go.sum
 
       - name: Cache Maven wrapper distribution
         if: ${{ inputs.script != 'author' }}
@@ -219,7 +219,7 @@ jobs:
       - name: Verify robustness test execution
         if: ${{ inputs.script == 'robustness' }}
         # An older requested ref without this guard/test harness must fail clearly.
-        run: python3 dev-support/linearizability-checker/verify-results.py --mode "$MODE"
+        run: python3 ratis-robustness/src/test/python/verify-results.py --mode "$MODE"
         env:
           MODE: ${{ contains(inputs.script-args, '-Dratis.robustness.stress=true') && 'stress' || 'bounded' }}
 

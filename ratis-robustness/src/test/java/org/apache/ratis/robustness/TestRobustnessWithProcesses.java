@@ -17,6 +17,8 @@
  */
 package org.apache.ratis.robustness;
 
+import org.apache.ratis.examples.counter.CounterCommand;
+import org.apache.ratis.examples.counter.server.CounterStateMachine;
 import org.apache.ratis.BaseTest;
 import org.apache.ratis.client.RaftClient;
 import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
@@ -84,8 +86,8 @@ public class TestRobustnessWithProcesses extends BaseTest {
   private static CompletableFuture<Long> send(ClientHistory<Operation, Long> history, int worker, RaftClient client, boolean write,
       RaftPeerId peer) {
     return history.record(worker, client.getId().toString(), write? Operation.INCREMENT : Operation.QUERY,
-        peer == null? "leader" : peer.toString(), () -> write? client.async().send(CounterStateMachine.INCREMENT)
-            : client.async().sendReadOnly(CounterStateMachine.QUERY, peer));
+        peer == null? "leader" : peer.toString(), () -> write? client.async().send(CounterCommand.INCREMENT.getMessage())
+            : client.async().sendReadOnly(CounterCommand.GET.getMessage(), peer));
   }
 
   private void run(boolean pause, Type type, boolean lease, boolean snapshot) throws Exception {

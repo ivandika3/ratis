@@ -40,12 +40,12 @@ for arg in "$@"; do
     verify_mode=bounded
   fi
 done
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dev-support/linearizability-checker -p 'test_*.py'
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s ratis-robustness/src/test/python -p 'test_*.py'
 # Exclude stale reports from a previous local invocation when checking actual execution.
-rm -f "$ROOT"/ratis-test/target/surefire-reports/TEST-*.xml
+rm -f "$ROOT"/ratis-robustness/target/surefire-reports/TEST-*.xml
 
 (
-  cd "$ROOT/dev-support/linearizability-checker"
+  cd "$ROOT/ratis-robustness/src/test/go"
   go version
   go test -race ./...
   go build -trimpath -o "$REPORT_DIR/linearizability-checker" .
@@ -65,18 +65,18 @@ if [[ -n "$revision" ]]; then
   fi
 fi
 set +e
-"$MVN" -B --fail-at-end -pl ratis-test -am -Probustness-tests \
+"$MVN" -B --fail-at-end -pl ratis-robustness -am -Probustness-tests \
   -Dratis.robustness.checker="$REPORT_DIR/linearizability-checker" \
   -Dratis.robustness.reports="$REPORT_DIR/histories" \
   -Dratis.robustness.revision="${revision:-unknown}" -Dratis.robustness.dirty="$dirty" "-Dratis.robustness.seed=$robustness_seed" "$@" test 2>&1 | tee "$REPORT_DIR/output.log"
 rc=${PIPESTATUS[0]}
 set -e
 if [[ "$rc" == 0 ]]; then
-  python3 dev-support/linearizability-checker/verify-results.py --mode "$verify_mode" || rc=$?
+  python3 ratis-robustness/src/test/python/verify-results.py --mode "$verify_mode" || rc=$?
 fi
 
 mkdir -p "$REPORT_DIR/surefire-reports"
-for report in "$ROOT"/ratis-test/target/surefire-reports/*robustness* "$ROOT"/ratis-test/target/surefire-reports/*TestRobustnessWithGrpc*; do
+for report in "$ROOT"/ratis-robustness/target/surefire-reports/*robustness* "$ROOT"/ratis-robustness/target/surefire-reports/*TestRobustnessWithGrpc*; do
   if [[ -f "$report" ]]; then
     cp "$report" "$REPORT_DIR/surefire-reports/"
   fi

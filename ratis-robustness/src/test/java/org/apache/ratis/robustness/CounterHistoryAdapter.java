@@ -22,6 +22,7 @@ import org.apache.ratis.thirdparty.com.google.gson.JsonElement;
 import org.apache.ratis.thirdparty.com.google.gson.JsonNull;
 import org.apache.ratis.thirdparty.com.google.gson.JsonPrimitive;
 
+import java.nio.ByteBuffer;
 import java.util.Objects;
 
 /** History payloads for the counter workload. */
@@ -64,7 +65,11 @@ public final class CounterHistoryAdapter implements HistoryAdapter<CounterHistor
 
   @Override
   public Long decodeReply(Message message) {
-    final long value = Long.parseLong(message.getContent().toStringUtf8());
+    final ByteBuffer bytes = message.getContent().asReadOnlyByteBuffer();
+    if (bytes.remaining() != Integer.BYTES) {
+      throw new IllegalArgumentException("Counter reply requires a four-byte integer");
+    }
+    final long value = bytes.getInt();
     if (value < 0) {
       throw new IllegalArgumentException("Negative counter reply");
     }

@@ -29,7 +29,8 @@ import org.apache.ratis.retry.RetryPolicies;
 import org.apache.ratis.robustness.ClientHistory;
 import org.apache.ratis.robustness.CounterHistoryAdapter.Operation;
 import org.apache.ratis.robustness.CounterHistoryAdapter;
-import org.apache.ratis.robustness.CounterStateMachine;
+import org.apache.ratis.examples.counter.CounterCommand;
+import org.apache.ratis.examples.counter.server.CounterStateMachine;
 import org.apache.ratis.robustness.LinearizabilityChecker;
 import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.RaftServerConfigKeys;
@@ -104,8 +105,8 @@ public class TestRobustnessWithGrpc extends BaseTest {
   private static CompletableFuture<Long> send(ClientHistory<Operation, Long> history, int worker, RaftClient client, boolean write,
       RaftPeerId peer) {
     return history.record(worker, client.getId().toString(), write? Operation.INCREMENT : Operation.QUERY,
-        peer == null? "leader" : peer.toString(), () -> write? client.async().send(CounterStateMachine.INCREMENT)
-            : client.async().sendReadOnly(CounterStateMachine.QUERY, peer));
+        peer == null? "leader" : peer.toString(), () -> write? client.async().send(CounterCommand.INCREMENT.getMessage())
+            : client.async().sendReadOnly(CounterCommand.GET.getMessage(), peer));
   }
 
   private void run(Scenario scenario, Type type, boolean lease) throws Exception {
