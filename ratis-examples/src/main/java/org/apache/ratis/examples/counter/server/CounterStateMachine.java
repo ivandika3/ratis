@@ -62,6 +62,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>
  * - {@link CounterCommand#INCREMENT} is a transactional command
  *   which is handled by the {@link #applyTransaction(TransactionContext)} method.
+ * <p>
+ * Application, state restoration, queries, and snapshot state capture share the instance monitor
+ * so queries cannot observe an applied index before its counter update is complete.
  */
 public class CounterStateMachine extends BaseStateMachine {
   /** The state of the {@link CounterStateMachine}. */
@@ -107,11 +110,11 @@ public class CounterStateMachine extends BaseStateMachine {
   }
 
   synchronized void updateState(TermIndex applied, int counterValue) {
-    counter.set(counterValue);
     updateLastAppliedTermIndex(applied);
+    counter.set(counterValue);
   }
 
-  private synchronized int incrementCounter(TermIndex termIndex) {
+  private int incrementCounter(TermIndex termIndex) {
     if (simulatedSlowness != null) {
       try {
         simulatedSlowness.sleep();
@@ -120,9 +123,8 @@ public class CounterStateMachine extends BaseStateMachine {
         Thread.currentThread().interrupt();
       }
     }
-    final int incremented = counter.incrementAndGet();
     updateLastAppliedTermIndex(termIndex);
-    return incremented;
+    return counter.incrementAndGet();
   }
 
   /**
@@ -237,7 +239,7 @@ public class CounterStateMachine extends BaseStateMachine {
    * @return a {@link Message} containing the current counter value as a {@link String}.
    */
   @Override
-  public CompletableFuture<Message> query(Message request) {
+  public synchronized CompletableFuture<Message> query(Message request) {
     if (!CounterCommand.GET.matches(request)) {
       return JavaUtils.completeExceptionally(new IllegalArgumentException("Invalid Command: " + request));
     }
@@ -265,9 +267,9 @@ public class CounterStateMachine extends BaseStateMachine {
    * @return the message containing the updated counter value
    */
   @Override
-  public CompletableFuture<Message> applyTransaction(TransactionContext trx) {
+  public synchronized CompletableFuture<Message> applyTransaction(TransactionContext trx) {
     final LogEntryProto entry = trx.getLogEntry();
-    //increment the counter and update term-index
+    //update term-index and increment the counter
     final TermIndex termIndex = TermIndex.valueOf(entry);
     final int incremented = incrementCounter(termIndex);
 
