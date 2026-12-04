@@ -17,6 +17,7 @@
  */
 package org.apache.ratis.examples.counter.server;
 
+import org.apache.ratis.RaftTestUtil;
 import org.apache.ratis.examples.counter.CounterCommand;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
@@ -31,25 +32,28 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Regression tests for applying and recovering the example counter. */
 public class TestCounterStateMachine {
   @TempDir
   private Path directory;
 
-  @Test
+  @ParameterizedTest(name = "restore={0}, stale={1}")
+  @CsvSource({"false, false", "false, true", "true, false", "true, true"})
   @Timeout(30)
-  public void testStaleReadIncludesMinimumIndex() throws Exception {
+  public void testReadsWaitForStateUpdate(boolean restore, boolean stale) throws Exception {
     final CountDownLatch published = new CountDownLatch(1);
     final CountDownLatch resume = new CountDownLatch(1);
     final CounterStateMachine stateMachine = new CounterStateMachine() {
@@ -69,19 +73,36 @@ public class TestCounterStateMachine {
     final LogEntryProto entry = LogEntryProto.newBuilder().setTerm(1).setIndex(1)
         .setStateMachineLogEntry(StateMachineLogEntryProto.newBuilder()
             .setLogData(CounterCommand.INCREMENT.getMessage().getContent())).build();
-    final ExecutorService executor = Executors.newSingleThreadExecutor();
-    final Future<CompletableFuture<Message>> applied = executor.submit(
-        () -> stateMachine.applyTransaction(stateMachine.startTransaction(entry, RaftPeerRole.FOLLOWER)));
+    final ExecutorService executor = Executors.newFixedThreadPool(2);
+    final Future<?> applied = executor.submit(() -> {
+      if (restore) {
+        stateMachine.updateState(TermIndex.valueOf(entry), 1);
+      } else {
+        stateMachine.applyTransaction(stateMachine.startTransaction(entry, RaftPeerRole.FOLLOWER)).join();
+      }
+    });
     try {
       Assertions.assertTrue(published.await(10, TimeUnit.SECONDS));
-      final Message reply = stateMachine.queryStale(CounterCommand.GET.getMessage(), entry.getIndex()).join();
+      Assertions.assertEquals(TermIndex.valueOf(entry), stateMachine.getLastAppliedTermIndex());
+      final AtomicReference<Thread> reader = new AtomicReference<>();
+      final Future<Message> read = executor.submit(() -> {
+        reader.set(Thread.currentThread());
+        return (stale? stateMachine.queryStale(CounterCommand.GET.getMessage(), entry.getIndex())
+            : stateMachine.query(CounterCommand.GET.getMessage())).join();
+      });
+      RaftTestUtil.waitFor(() -> read.isDone() || reader.get() != null && reader.get().getState() == Thread.State.BLOCKED,
+          10, 5000);
+      Assertions.assertFalse(read.isDone(), "Reads must wait until the counter and applied index are updated together");
+      resume.countDown();
+      final Message reply = read.get(10, TimeUnit.SECONDS);
       Assertions.assertEquals(1, reply.asReadOnlyByteBuffer().getInt());
     } finally {
       resume.countDown();
       try {
-        applied.get(10, TimeUnit.SECONDS).join();
+        applied.get(10, TimeUnit.SECONDS);
       } finally {
         executor.shutdownNow();
+        Assertions.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
       }
     }
   }
