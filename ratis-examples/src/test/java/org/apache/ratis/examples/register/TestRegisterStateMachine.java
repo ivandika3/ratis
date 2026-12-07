@@ -34,13 +34,22 @@ import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.protocol.exceptions.StateMachineException;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.impl.MiniRaftCluster;
+import org.apache.ratis.server.protocol.TermIndex;
 import org.apache.ratis.statemachine.StateMachine;
 import org.apache.ratis.statemachine.TransactionContext;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -65,6 +74,56 @@ public class TestRegisterStateMachine extends BaseTest {
             .setLogData(request.toMessage().getContent())).build();
     return RegisterStateMachine.Reply.parse(state.applyTransaction(TransactionContext.newBuilder()
         .setStateMachine(state).setServerRole(RaftPeerRole.FOLLOWER).setLogEntry(entry).build()).join());
+  }
+
+  @ParameterizedTest(name = "stale={0}")
+  @ValueSource(booleans = {false, true})
+  @Timeout(30)
+  public void testReadsWaitForStateUpdate(boolean stale) throws Exception {
+    final CountDownLatch published = new CountDownLatch(1);
+    final CountDownLatch resume = new CountDownLatch(1);
+    final RegisterStateMachine state = new RegisterStateMachine() {
+      @Override
+      protected boolean updateLastAppliedTermIndex(TermIndex termIndex) {
+        final boolean updated = super.updateLastAppliedTermIndex(termIndex);
+        published.countDown();
+        try {
+          assertTrue(resume.await(10, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException(e);
+        }
+        return updated;
+      }
+    };
+    final ExecutorService executor = Executors.newFixedThreadPool(2);
+    final Future<RegisterStateMachine.Reply> applied = executor.submit(
+        () -> apply(state, RegisterStateMachine.Request.put("x", "A")));
+    try {
+      assertTrue(published.await(10, TimeUnit.SECONDS));
+      final AtomicReference<Thread> reader = new AtomicReference<>();
+      final Future<Message> read = executor.submit(() -> {
+        reader.set(Thread.currentThread());
+        final Message request = RegisterStateMachine.Request.get("x").toMessage();
+        return (stale? state.queryStale(request, 1) : state.query(request)).join();
+      });
+      RaftTestUtil.waitFor(() -> read.isDone() || reader.get() != null && reader.get().getState() == Thread.State.BLOCKED,
+          10, 5000);
+      assertFalse(read.isDone(), "Reads must wait until the register and applied index are updated together");
+      resume.countDown();
+      final RegisterStateMachine.Reply reply = RegisterStateMachine.Reply.parse(read.get(10, TimeUnit.SECONDS));
+      assertEquals("A", reply.getValue());
+      assertEquals(1, reply.getVersion());
+      assertTrue(reply.isSuccess());
+    } finally {
+      resume.countDown();
+      try {
+        applied.get(10, TimeUnit.SECONDS);
+      } finally {
+        executor.shutdownNow();
+        assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+      }
+    }
   }
 
   @Test

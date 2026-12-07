@@ -255,10 +255,10 @@ public class RegisterStateMachine extends BaseStateMachine {
     final boolean success = request.version == null || request.version == current.version;
     final Reply reply = success? new Reply(request.value, Math.addExact(current.version, 1), true)
         : new Reply(current.value, current.version, false);
+    updateLastAppliedTermIndex(TermIndex.valueOf(transaction.getLogEntry()));
     if (success) {
       registers.put(request.key, reply);
     }
-    updateLastAppliedTermIndex(TermIndex.valueOf(transaction.getLogEntry()));
     return CompletableFuture.completedFuture(reply.toMessage());
   }
 
