@@ -175,9 +175,61 @@ func TestCommandRejectsMalformedInput(t *testing.T) {
 			t.Fatal(err)
 		}
 		var stdout bytes.Buffer
-		if code := run([]string{"-history", path, "-output", filepath.Join(dir, "report")}, &stdout); code != 3 {
+		output := filepath.Join(dir, "report")
+		if code := run([]string{"-history", path, "-output", output}, &stdout); code != 3 {
 			t.Fatalf("accepted %q: exit %d, %s", input, code, stdout.String())
 		}
+		saved, err := os.ReadFile(filepath.Join(output, "history.json"))
+		if err != nil || string(saved) != input {
+			t.Fatalf("original input was not retained: %q, %v", saved, err)
+		}
+	}
+}
+
+func TestCommandReportsArgumentErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name, message string
+		args          []string
+	}{
+		{"missing history", "usage:", nil},
+		{"unknown flag", "flag provided but not defined", []string{"-unexpected"}},
+		{"missing flag value", "flag needs an argument", []string{"-history"}},
+		{"invalid timeout", "invalid value", []string{"-timeout", "invalid"}},
+		{"zero timeout", "timeout must be positive", []string{"-history", "unused.json", "-timeout", "0s"}},
+		{"negative timeout", "timeout must be positive", []string{"-history", "unused.json", "-timeout", "-1s"}},
+		{"positional argument", "usage:", []string{"-history", "unused.json", "extra"}},
+		{"help", "flag: help requested", []string{"-help"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			output := filepath.Join(t.TempDir(), "report")
+			args := append([]string{"-output", output}, tt.args...)
+			var stdout bytes.Buffer
+			if code := run(args, &stdout); code != 3 {
+				t.Fatalf("exit %d: %s", code, stdout.String())
+			}
+			var result Result
+			if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.Result != "error" || !strings.Contains(result.Error, tt.message) {
+				t.Fatalf("unexpected argument error: %+v", result)
+			}
+			data, err := os.ReadFile(filepath.Join(output, "result.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved Result
+			if err := json.Unmarshal(data, &saved); err != nil {
+				t.Fatal(err)
+			}
+			if saved != result {
+				t.Fatalf("saved result differs from stdout: %+v, %+v", saved, result)
+			}
+			verdict, err := os.ReadFile(filepath.Join(output, "verdict.txt"))
+			if err != nil || string(verdict) != "error\n" {
+				t.Fatalf("unexpected saved verdict: %q, %v", verdict, err)
+			}
+		})
 	}
 }
 
@@ -230,6 +282,37 @@ func TestReportFailureCannotLeaveValidResult(t *testing.T) {
 	}
 	if result.Result != "error" {
 		t.Fatalf("saved a misleading verdict: %+v", result)
+	}
+}
+
+func TestResultWriteFailureClearsValidVerdict(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "input.json")
+	data := `{"version":1,"model":"counter","initial":0,"operations":[{"id":1,"function":"query","input":null,"call":1,"return":2,"outcome":"ok","output":0}]}`
+	if err := os.WriteFile(input, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(dir, "report")
+	if err := os.MkdirAll(filepath.Join(output, "result.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(output, "verdict.txt"), []byte("valid\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout bytes.Buffer
+	if code := run([]string{"-history", input, "-output", output}, &stdout); code != 3 {
+		t.Fatalf("exit %d: %s", code, stdout.String())
+	}
+	var result Result
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Result != "error" || !strings.Contains(result.Error, "result.json") {
+		t.Fatalf("unexpected report error: %+v", result)
+	}
+	verdict, err := os.ReadFile(filepath.Join(output, "verdict.txt"))
+	if err != nil || string(verdict) != "error\n" {
+		t.Fatalf("saved a misleading verdict: %q, %v", verdict, err)
 	}
 }
 

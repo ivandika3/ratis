@@ -16,9 +16,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"os"
+	"path/filepath"
 
 	"github.com/anishathalye/porcupine"
 )
@@ -57,6 +61,41 @@ type Fault struct {
 	Action       string `json:"action"`
 	Detail       string `json:"detail"`
 	ElapsedNanos *int64 `json:"elapsedNanos,omitempty"`
+}
+
+// loadHistory saves the original input before decoding it so malformed histories remain available for replay.
+func loadHistory(path, output string) (History, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return History{}, err
+	}
+	data, err := io.ReadAll(io.LimitReader(file, 16*1024*1024+1))
+	closeErr := file.Close()
+	if err != nil {
+		return History{}, err
+	}
+	if closeErr != nil {
+		return History{}, closeErr
+	}
+	if len(data) > 16*1024*1024 {
+		return History{}, fmt.Errorf("history exceeds 16 MiB")
+	}
+	if err := os.MkdirAll(output, 0755); err != nil {
+		return History{}, err
+	}
+	if err := os.WriteFile(filepath.Join(output, "history.json"), data, 0644); err != nil {
+		return History{}, err
+	}
+	var history History
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&history); err != nil {
+		return History{}, err
+	}
+	if err := decoder.Decode(new(interface{})); err != io.EOF {
+		return History{}, fmt.Errorf("expected exactly one history JSON object")
+	}
+	return history, nil
 }
 
 func (h History) normalize() (porcupine.Model, []porcupine.Operation, error) {
