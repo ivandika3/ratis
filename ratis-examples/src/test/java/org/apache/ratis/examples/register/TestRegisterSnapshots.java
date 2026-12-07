@@ -26,14 +26,21 @@ import org.apache.ratis.server.storage.RaftStorageTestUtils;
 import org.apache.ratis.statemachine.TransactionContext;
 import org.apache.ratis.util.LifeCycle;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Snapshot recovery must preserve every acknowledged register value and version. */
 public class TestRegisterSnapshots {
@@ -66,6 +73,72 @@ public class TestRegisterSnapshots {
   private static void assertRegister(RegisterStateMachine state, String key, String value, long version) {
     assertReply(RegisterStateMachine.Reply.parse(state.query(RegisterStateMachine.Request.get(key).toMessage()).join()),
         value, version, true);
+  }
+
+  @Test
+  @Timeout(30)
+  public void testQueriesAndWritesProceedDuringSnapshot() throws Exception {
+    final CountDownLatch captured = new CountDownLatch(1);
+    final CountDownLatch resume = new CountDownLatch(1);
+    try (RaftStorage storage = RaftStorageTestUtils.newRaftStorage(directory.toFile());
+         RegisterStateMachine state = new RegisterStateMachine() {
+           @Override
+           public TermIndex getLastAppliedTermIndex() {
+             final TermIndex applied = super.getLastAppliedTermIndex();
+             return new TermIndex() {
+               @Override
+               public long getTerm() {
+                 // Pause after state capture, when the term is used to name the snapshot file.
+                 captured.countDown();
+                 try {
+                   assertTrue(resume.await(10, TimeUnit.SECONDS));
+                 } catch (InterruptedException e) {
+                   Thread.currentThread().interrupt();
+                   throw new IllegalStateException(e);
+                 }
+                 return applied.getTerm();
+               }
+
+               @Override
+               public long getIndex() {
+                 return applied.getIndex();
+               }
+             };
+           }
+         }) {
+      state.getStateMachineStorage().init(storage);
+      state.reinitialize();
+      apply(state, RegisterStateMachine.Request.put("x", "A"));
+      final ExecutorService executor = Executors.newFixedThreadPool(2);
+      final Future<Long> snapshot = executor.submit(state::takeSnapshot);
+      try {
+        assertTrue(captured.await(10, TimeUnit.SECONDS));
+        final Future<?> traffic = executor.submit(() -> {
+          assertRegister(state, "x", "A", 1);
+          assertReply(apply(state, RegisterStateMachine.Request.cas("x", "B", 1)), "B", 2, true);
+          apply(state, RegisterStateMachine.Request.put("new", "C"));
+          assertRegister(state, "x", "B", 2);
+        });
+        traffic.get(5, TimeUnit.SECONDS);
+        resume.countDown();
+        assertEquals(1, snapshot.get(10, TimeUnit.SECONDS).longValue());
+      } finally {
+        resume.countDown();
+        try {
+          snapshot.get(10, TimeUnit.SECONDS);
+        } finally {
+          executor.shutdownNow();
+          assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+        }
+      }
+    }
+
+    try (RaftStorage storage = RaftStorageTestUtils.newRaftStorage(directory.toFile());
+         RegisterStateMachine recovered = initialize(storage)) {
+      assertEquals(TermIndex.valueOf(1, 1), recovered.getLastAppliedTermIndex());
+      assertRegister(recovered, "x", "A", 1);
+      assertRegister(recovered, "new", "", 0);
+    }
   }
 
   @Test

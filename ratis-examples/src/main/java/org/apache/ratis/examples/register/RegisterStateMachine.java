@@ -277,12 +277,18 @@ public class RegisterStateMachine extends BaseStateMachine {
   }
 
   @Override
-  public synchronized long takeSnapshot() throws IOException {
-    final TermIndex applied = getLastAppliedTermIndex();
+  public long takeSnapshot() throws IOException {
+    final Map<String, Reply> copy;
+    final TermIndex applied;
+    synchronized (this) {
+      // Reply is immutable, so copying the map preserves the state at this index.
+      copy = new TreeMap<>(registers);
+      applied = getLastAppliedTermIndex();
+    }
     final File file = storage.getSnapshotFile(applied.getTerm(), applied.getIndex());
     try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new AtomicFileOutputStream(file)))) {
-      out.writeInt(registers.size());
-      for (Map.Entry<String, Reply> entry : registers.entrySet()) {
+      out.writeInt(copy.size());
+      for (Map.Entry<String, Reply> entry : copy.entrySet()) {
         writeString(out, entry.getKey());
         writeString(out, entry.getValue().value);
         out.writeLong(entry.getValue().version);
