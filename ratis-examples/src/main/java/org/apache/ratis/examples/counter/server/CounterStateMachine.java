@@ -63,8 +63,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * - {@link CounterCommand#INCREMENT} is a transactional command
  *   which is handled by the {@link #applyTransaction(TransactionContext)} method.
  * <p>
- * Application, state restoration, queries, and snapshot state capture share the instance monitor
- * so queries cannot observe an applied index before its counter update is complete.
+ * Application, state restoration, queries, and snapshot state capture share the instance monitor.
+ * The applied index is published before changing the counter; queries and snapshot state capture
+ * cannot observe the intermediate state.
  */
 public class CounterStateMachine extends BaseStateMachine {
   /** The state of the {@link CounterStateMachine}. */
