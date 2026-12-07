@@ -25,10 +25,19 @@ import (
 	"github.com/anishathalye/porcupine"
 )
 
+type registerCommand string
+
+const (
+	registerGet registerCommand = "get"
+	registerPut registerCommand = "put"
+	registerCAS registerCommand = "cas"
+)
+
 type RegisterInput struct {
 	Key     string  `json:"key"`
 	Value   *string `json:"value,omitempty"`
 	Version *int64  `json:"version,omitempty"`
+	command registerCommand
 }
 
 type RegisterOutput struct {
@@ -63,22 +72,24 @@ func registerAdapter(initial json.RawMessage) (modelAdapter, error) {
 			if in == nil || in.Key == "" {
 				return nil, fmt.Errorf("register input requires a key")
 			}
-			switch function {
-			case "get":
+			command := registerCommand(function)
+			switch command {
+			case registerGet:
 				if in.Value != nil || in.Version != nil {
 					return nil, fmt.Errorf("get has no value or precondition")
 				}
-			case "put":
+			case registerPut:
 				if in.Value == nil || in.Version != nil {
 					return nil, fmt.Errorf("put requires a value and no precondition")
 				}
-			case "cas":
+			case registerCAS:
 				if in.Value == nil || in.Version == nil || *in.Version < 0 {
 					return nil, fmt.Errorf("cas requires a value and nonnegative version")
 				}
 			default:
 				return nil, fmt.Errorf("unknown register function %q", function)
 			}
+			in.command = command
 			return *in, nil
 		},
 		DecodeOutput: func(data json.RawMessage) (interface{}, error) {
@@ -121,15 +132,18 @@ func registerModel() porcupine.Model {
 			current, request, result := state.(registerState), input.(ModelInput), output.(ModelOutput)
 			in := request.Value.(RegisterInput)
 			next, success := current, true
-			switch request.Function {
-			case "put", "cas":
-				success = request.Function == "put" || *in.Version == current.Version
+			switch in.command {
+			case registerGet:
+			case registerPut, registerCAS:
+				success = in.command == registerPut || *in.Version == current.Version
 				if success {
 					if current.Version == math.MaxInt64 {
 						return nil
 					}
 					next = registerState{*in.Value, current.Version + 1}
 				}
+			default:
+				return nil
 			}
 			if result.Outcome == "fail" {
 				return []interface{}{current}

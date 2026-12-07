@@ -38,9 +38,11 @@ import org.apache.ratis.server.protocol.TermIndex;
 import org.apache.ratis.statemachine.StateMachine;
 import org.apache.ratis.statemachine.TransactionContext;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
+import org.apache.ratis.thirdparty.com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.concurrent.CompletionException;
@@ -74,6 +76,45 @@ public class TestRegisterStateMachine extends BaseTest {
             .setLogData(request.toMessage().getContent())).build();
     return RegisterStateMachine.Reply.parse(state.applyTransaction(TransactionContext.newBuilder()
         .setStateMachine(state).setServerRole(RaftPeerRole.FOLLOWER).setLogEntry(entry).build()).join());
+  }
+
+  @ParameterizedTest
+  @EnumSource(RegisterCommand.class)
+  public void testRequestCodecRoundTrip(RegisterCommand command) {
+    final String json;
+    switch (command) {
+    case GET:
+      json = "{\"key\":\"x\",\"function\":\"get\"}";
+      break;
+    case PUT:
+      json = "{\"function\":\"put\",\"key\":\"x\",\"value\":\"\"}";
+      break;
+    case CAS:
+      json = "{\"key\":\"x\",\"value\":\"A\\n\\uD83D\\uDE80\",\"version\":9223372036854775807,\"function\":\"cas\"}";
+      break;
+    default:
+      throw new AssertionError(command);
+    }
+    final RegisterStateMachine.Request request = RegisterStateMachine.Request.parse(Message.valueOf(json));
+    assertEquals(command, request.getCommand());
+    assertEquals("x", request.getKey());
+    assertEquals(JsonParser.parseString(json), JsonParser.parseString(request.toMessage().getContent().toStringUtf8()));
+    final RegisterStateMachine.Request decoded = RegisterStateMachine.Request.parse(request.toMessage());
+    assertEquals(request.getCommand(), decoded.getCommand());
+    assertEquals(request.getKey(), decoded.getKey());
+    assertEquals(request.getValue(), decoded.getValue());
+    assertEquals(request.getVersion(), decoded.getVersion());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testReplyCodecRoundTrip(boolean success) {
+    final String json = "{\"success\":" + success + ",\"version\":0,\"value\":\"\"}";
+    final RegisterStateMachine.Reply reply = RegisterStateMachine.Reply.parse(Message.valueOf(json));
+    assertEquals(success, reply.isSuccess());
+    assertEquals(0, reply.getVersion());
+    assertEquals("", reply.getValue());
+    assertEquals(JsonParser.parseString(json), JsonParser.parseString(reply.toMessage().getContent().toStringUtf8()));
   }
 
   @ParameterizedTest(name = "stale={0}")
@@ -181,16 +222,36 @@ public class TestRegisterStateMachine extends BaseTest {
   @Test
   public void testMalformedSuccessfulPayloadIsRejected() {
     for (String payload : new String[]{"{}", "{\"value\":\"A\",\"version\":1}",
+        "{\"value\":\"A\",\"value\":\"B\",\"version\":1,\"success\":true}",
+        "{'value':'A','version':1,'success':true}",
+        "{\"value\":\"\\ud800\",\"version\":1,\"success\":true}",
+        "{\"value\":\"A\",\"version\":0.5,\"success\":true}",
+        "{\"value\":\"A\",\"version\":\"1\",\"success\":true}",
+        "{\"value\":\"A\",\"version\":9223372036854775808,\"success\":true}",
+        "{\"value\":\"A\",\"version\":1,\"success\":null}",
+        "{\"value\":\"A\",\"version\":1,\"success\":true,\"extra\":0}",
+        "{\"value\":\"A\",\"version\":1,\"success\":true} true",
         "{\"value\":\"A\",\"version\":1,\"success\":\"true\"}",
         "{\"value\":\"A\",\"version\":-1,\"success\":true}"}) {
       assertThrows(IllegalArgumentException.class, () -> RegisterStateMachine.Reply.parse(Message.valueOf(payload)));
     }
+    final ByteString invalidUtf8 = ByteString.copyFromUtf8("{\"value\":\"")
+        .concat(ByteString.copyFrom(new byte[]{(byte)0x80}))
+        .concat(ByteString.copyFromUtf8("\",\"version\":1,\"success\":true}"));
+    assertThrows(IllegalArgumentException.class, () -> RegisterStateMachine.Reply.parse(Message.valueOf(invalidUtf8)));
   }
 
   @Test
   public void testMalformedWritesAreRejectedBeforeAppend() throws Exception {
     final RegisterStateMachine state = new RegisterStateMachine();
     for (String payload : new String[]{"null", "[]", "{}", "not JSON",
+        "{\"function\":\"delete\",\"key\":\"x\",\"value\":\"A\"}",
+        "{\"function\":\"PUT\",\"key\":\"x\",\"value\":\"A\"}",
+        "{\"function\":\"get\",\"function\":\"put\",\"key\":\"x\",\"value\":\"A\"}",
+        "{\"function\":\"put\",\"key\":\"first\",\"key\":\"x\",\"value\":\"A\"}",
+        "{\"function\":\"cas\",\"key\":\"x\",\"value\":\"A\",\"version\":0,\"version\":1}",
+        "{'function':'put','key':'x','value':'A'}",
+        "{\"function\":\"put\",\"key\":\"x\",\"value\":\"A\"} {}",
         "{\"function\":\"put\",\"key\":\"x\"}",
         "{\"function\":\"put\",\"key\":\"\",\"value\":\"A\"}",
         "{\"function\":\"put\",\"key\":1,\"value\":\"A\"}",

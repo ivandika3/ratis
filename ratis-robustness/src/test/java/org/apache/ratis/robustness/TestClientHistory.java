@@ -161,6 +161,21 @@ public class TestClientHistory {
     assertTrue(json.contains("\"call\":2,\"return\":3"), json);
   }
   @Test
+  public void testRegisterAdapterProjectsTypedCommands() {
+    final RegisterStateMachine.Request[] requests = {
+        RegisterStateMachine.Request.get("x"), RegisterStateMachine.Request.put("x", "A"),
+        RegisterStateMachine.Request.cas("x", "B", 0)
+    };
+    final String[] functions = {"get", "put", "cas"};
+    final String[] inputs = {"{\"key\":\"x\"}", "{\"key\":\"x\",\"value\":\"A\"}",
+        "{\"key\":\"x\",\"value\":\"B\",\"version\":0}"};
+    for (int i = 0; i < requests.length; i++) {
+      assertEquals(functions[i], RegisterHistoryAdapter.INSTANCE.getFunction(requests[i]));
+      assertEquals(JsonParser.parseString(inputs[i]), RegisterHistoryAdapter.INSTANCE.encodeInput(requests[i]));
+    }
+  }
+
+  @Test
   public void testRegisterHistoryPreservesFullResponsesAndElapsedTimes() throws Exception {
     final ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history =
         new ClientHistory<>(RegisterHistoryAdapter.INSTANCE);

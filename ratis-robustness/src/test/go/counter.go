@@ -25,6 +25,22 @@ import (
 	"github.com/anishathalye/porcupine"
 )
 
+type counterCommand string
+
+const (
+	counterIncrement counterCommand = "increment"
+	counterQuery     counterCommand = "query"
+)
+
+type counterInput struct {
+	command counterCommand
+}
+
+// Counter commands carry no payload in history JSON; the command is normalized metadata.
+func (counterInput) MarshalJSON() ([]byte, error) {
+	return []byte("null"), nil
+}
+
 func counterAdapter(initial json.RawMessage) (modelAdapter, error) {
 	var value *int64
 	if err := decodeJSON(initial, &value); err != nil {
@@ -36,10 +52,16 @@ func counterAdapter(initial json.RawMessage) (modelAdapter, error) {
 	return modelAdapter{
 		Model: counterModel(*value),
 		DecodeInput: func(function string, data json.RawMessage) (interface{}, error) {
-			if (function != "increment" && function != "query") || !bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-				return nil, fmt.Errorf("counter requires increment/query with null input")
+			if !bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+				return nil, fmt.Errorf("counter input must be null")
 			}
-			return nil, nil
+			command := counterCommand(function)
+			switch command {
+			case counterIncrement, counterQuery:
+				return counterInput{command: command}, nil
+			default:
+				return nil, fmt.Errorf("unknown counter function %q", function)
+			}
 		},
 		DecodeOutput: func(data json.RawMessage) (interface{}, error) {
 			var value *int64
@@ -62,8 +84,13 @@ func counterModel(initial int64) porcupine.Model {
 				return nil
 			}
 			n, in, out := state.(int64), input.(ModelInput), output.(ModelOutput)
-			function := in.Function
-			if out.Outcome == "fail" || (out.Outcome == "unknown" && function == "query") {
+			command := in.Value.(counterInput).command
+			switch command {
+			case counterIncrement, counterQuery:
+			default:
+				return nil
+			}
+			if out.Outcome == "fail" || (out.Outcome == "unknown" && command == counterQuery) {
 				return []interface{}{n}
 			}
 			if out.Outcome == "unknown" {
@@ -72,10 +99,10 @@ func counterModel(initial int64) porcupine.Model {
 				}
 				return []interface{}{n, n + 1}
 			}
-			if function == "query" && out.Value.(int64) == n {
+			if command == counterQuery && out.Value.(int64) == n {
 				return []interface{}{n}
 			}
-			if function == "increment" && n < math.MaxInt64 && out.Value.(int64) == n+1 {
+			if command == counterIncrement && n < math.MaxInt64 && out.Value.(int64) == n+1 {
 				return []interface{}{n + 1}
 			}
 			return nil

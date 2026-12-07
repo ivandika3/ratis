@@ -29,10 +29,6 @@ import org.apache.ratis.statemachine.TransactionContext;
 import org.apache.ratis.statemachine.impl.BaseStateMachine;
 import org.apache.ratis.statemachine.impl.SimpleStateMachineStorage;
 import org.apache.ratis.statemachine.impl.SingleFileSnapshotInfo;
-import org.apache.ratis.thirdparty.com.google.gson.Gson;
-import org.apache.ratis.thirdparty.com.google.gson.JsonElement;
-import org.apache.ratis.thirdparty.com.google.gson.JsonObject;
-import org.apache.ratis.thirdparty.com.google.gson.JsonParser;
 import org.apache.ratis.util.AtomicFileOutputStream;
 import org.apache.ratis.util.JavaUtils;
 import org.apache.ratis.util.MD5FileUtil;
@@ -53,16 +49,14 @@ import java.util.concurrent.CompletableFuture;
 
 /** Independent string registers with atomic per-key version checks and durable snapshots. */
 public class RegisterStateMachine extends BaseStateMachine {
-  private static final Gson GSON = new Gson();
-
   public static final class Request {
-    private final String function;
+    private final RegisterCommand command;
     private final String key;
     private final String value;
     private final Long version;
 
-    private Request(String function, String key, String value, Long version) {
-      this.function = function;
+    private Request(RegisterCommand command, String key, String value, Long version) {
+      this.command = command;
       this.key = validateString(key, "key");
       this.value = value;
       this.version = version;
@@ -72,77 +66,44 @@ public class RegisterStateMachine extends BaseStateMachine {
     }
 
     public static Request get(String key) {
-      return new Request("get", key, null, null);
+      return new Request(RegisterCommand.GET, key, null, null);
     }
 
     public static Request put(String key, String value) {
-      return new Request("put", key, validateString(value, "value"), null);
+      return new Request(RegisterCommand.PUT, key, validateString(value, "value"), null);
     }
 
     public static Request cas(String key, String value, long version) {
       if (version < 0) {
         throw new IllegalArgumentException("Register version must be nonnegative");
       }
-      return new Request("cas", key, validateString(value, "value"), version);
+      return new Request(RegisterCommand.CAS, key, validateString(value, "value"), version);
     }
 
-    public String getFunction() {
-      return function;
+    public RegisterCommand getCommand() {
+      return command;
     }
 
-    public Message toMessage() {
-      return Message.valueOf(GSON.toJson(this));
+    public String getKey() {
+      return key;
     }
 
-    static Request parse(Message message) {
-      try {
-        if (!message.getContent().isValidUtf8()) {
-          throw new IllegalArgumentException("Register request is not UTF-8");
-        }
-        final JsonObject json = JsonParser.parseString(message.getContent().toStringUtf8()).getAsJsonObject();
-        final String function = getString(json, "function");
-        final String key = getString(json, "key");
-        switch (function) {
-        case "get":
-          if (json.size() == 2) {
-            return get(key);
-          }
-          break;
-        case "put":
-          if (json.size() == 3) {
-            return put(key, getString(json, "value"));
-          }
-          break;
-        case "cas":
-          final JsonElement version = json.get("version");
-          if (json.size() == 4 && version != null && version.isJsonPrimitive()
-              && version.getAsJsonPrimitive().isNumber()) {
-            return cas(key, getString(json, "value"), version.getAsBigDecimal().longValueExact());
-          }
-          break;
-        default:
-          break;
-        }
-        throw new IllegalArgumentException("Invalid register request fields");
-      } catch (RuntimeException e) {
-        throw new IllegalArgumentException("Malformed register request", e);
-      }
-    }
-
-    private static String validateString(String value, String field) {
-      Objects.requireNonNull(value, field);
-      if (!StandardCharsets.UTF_8.newEncoder().canEncode(value)) {
-        throw new IllegalArgumentException("Register " + field + " must contain well-formed Unicode");
-      }
+    /** @return the value to write, or null for Get. */
+    public String getValue() {
       return value;
     }
 
-    private static String getString(JsonObject json, String field) {
-      final JsonElement value = json.get(field);
-      if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
-        throw new IllegalArgumentException("Register request requires string " + field);
-      }
-      return value.getAsString();
+    /** @return the expected version for CAS, or null for Get and Put. */
+    public Long getVersion() {
+      return version;
+    }
+
+    public Message toMessage() {
+      return RegisterCodec.toMessage(this);
+    }
+
+    static Request parse(Message message) {
+      return RegisterCodec.parseRequest(message);
     }
   }
 
@@ -151,8 +112,11 @@ public class RegisterStateMachine extends BaseStateMachine {
     private final long version;
     private final boolean success;
 
-    private Reply(String value, long version, boolean success) {
-      this.value = value;
+    Reply(String value, long version, boolean success) {
+      this.value = validateString(value, "value");
+      if (version < 0) {
+        throw new IllegalArgumentException("Register version must be nonnegative");
+      }
       this.version = version;
       this.success = success;
     }
@@ -170,24 +134,11 @@ public class RegisterStateMachine extends BaseStateMachine {
     }
 
     public Message toMessage() {
-      return Message.valueOf(GSON.toJson(this));
+      return RegisterCodec.toMessage(this);
     }
 
     public static Reply parse(Message message) {
-      try {
-        final JsonObject json = JsonParser.parseString(message.getContent().toStringUtf8()).getAsJsonObject();
-        if (json.size() != 3 || !json.getAsJsonPrimitive("value").isString()
-            || !json.getAsJsonPrimitive("version").isNumber() || !json.getAsJsonPrimitive("success").isBoolean()) {
-          throw new IllegalArgumentException("Incomplete register reply");
-        }
-        final long version = json.get("version").getAsBigDecimal().longValueExact();
-        if (version < 0) {
-          throw new IllegalArgumentException("Negative register version");
-        }
-        return new Reply(json.get("value").getAsString(), version, json.get("success").getAsBoolean());
-      } catch (RuntimeException e) {
-        throw new IllegalArgumentException("Malformed register reply: " + message, e);
-      }
+      return RegisterCodec.parseReply(message);
     }
   }
 
@@ -256,7 +207,7 @@ public class RegisterStateMachine extends BaseStateMachine {
   public TransactionContext startTransaction(RaftClientRequest request) throws IOException {
     final TransactionContext transaction = super.startTransaction(request);
     try {
-      if ("get".equals(Request.parse(request.getMessage()).function)) {
+      if (Request.parse(request.getMessage()).command == RegisterCommand.GET) {
         throw new IllegalArgumentException("Get must use query");
       }
     } catch (RuntimeException e) {
@@ -269,11 +220,11 @@ public class RegisterStateMachine extends BaseStateMachine {
   public synchronized CompletableFuture<Message> applyTransaction(TransactionContext transaction) {
     final Request request = Request.parse(
         Message.valueOf(transaction.getLogEntry().getStateMachineLogEntry().getLogData()));
-    if ("get".equals(request.function)) {
+    if (request.command == RegisterCommand.GET) {
       throw new IllegalArgumentException("Get must use query");
     }
     final RegisterState current = registers.getOrDefault(request.key, RegisterState.INITIAL_STATE);
-    final boolean success = request.version == null || request.version == current.version;
+    final boolean success = request.command == RegisterCommand.PUT || request.version == current.version;
     final RegisterState result = success? new RegisterState(request.value, Math.addExact(current.version, 1)) : current;
     updateLastAppliedTermIndex(TermIndex.valueOf(transaction.getLogEntry()));
     if (success) {
@@ -287,7 +238,7 @@ public class RegisterStateMachine extends BaseStateMachine {
   public synchronized CompletableFuture<Message> query(Message message) {
     try {
       final Request request = Request.parse(message);
-      if (!"get".equals(request.function)) {
+      if (request.command != RegisterCommand.GET) {
         throw new IllegalArgumentException("Only Get can use query");
       }
       final RegisterState current = registers.getOrDefault(request.key, RegisterState.INITIAL_STATE);
@@ -318,6 +269,14 @@ public class RegisterStateMachine extends BaseStateMachine {
     final MD5Hash digest = MD5FileUtil.computeAndSaveMd5ForFile(file);
     storage.updateLatestSnapshot(new SingleFileSnapshotInfo(new FileInfo(file.toPath(), digest), applied));
     return applied.getIndex();
+  }
+
+  private static String validateString(String value, String field) {
+    Objects.requireNonNull(value, field);
+    if (!StandardCharsets.UTF_8.newEncoder().canEncode(value)) {
+      throw new IllegalArgumentException("Register " + field + " must contain well-formed Unicode");
+    }
+    return value;
   }
 
   private static void writeString(DataOutputStream out, String value) throws IOException {

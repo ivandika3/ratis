@@ -17,6 +17,7 @@
  */
 package org.apache.ratis.robustness;
 
+import org.apache.ratis.examples.register.RegisterCommand;
 import org.apache.ratis.examples.register.RegisterStateMachine;
 import org.apache.ratis.BaseTest;
 import org.apache.ratis.RaftTestUtil;
@@ -109,7 +110,7 @@ public class TestRegisterWithGrpc extends BaseTest {
   private static CompletableFuture<RegisterStateMachine.Reply> send(ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history, int worker,
       RaftClient client, RegisterStateMachine.Request request, RaftPeerId peer) {
     return history.record(worker, client.getId().toString(), request, peer == null? "leader" : peer.toString(),
-        () -> "get".equals(request.getFunction())? client.async().sendReadOnly(request.toMessage(), peer)
+        () -> request.getCommand() == RegisterCommand.GET? client.async().sendReadOnly(request.toMessage(), peer)
             : client.async().send(request.toMessage()));
   }
 
