@@ -219,7 +219,7 @@ jobs:
       - name: Verify robustness test execution
         if: ${{ inputs.script == 'robustness' }}
         # An older requested ref without this guard/test harness must fail clearly.
-        run: python3 ratis-robustness/src/test/python/verify-results.py --mode "$MODE"
+        run: python3 ratis-robustness/src/test/python/verify_results.py --mode "$MODE"
         env:
           MODE: ${{ contains(inputs.script-args, '-Dratis.robustness.stress=true') && 'stress' || 'bounded' }}
 

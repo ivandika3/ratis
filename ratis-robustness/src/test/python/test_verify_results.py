@@ -14,93 +14,149 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib.util
+import contextlib
+import io
 from pathlib import Path
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
+import verify_results
+
 
 class VerifyResultsTest(unittest.TestCase):
     def setUp(self):
-        spec = importlib.util.spec_from_file_location("verify_results", Path(__file__).with_name("verify-results.py"))
-        self.module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.module)
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        self.reports = Path(self.directory.name)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.classname = "example.TestWorkload"
+        self.required = {self.classname: ("testRead", "testWrite")}
 
-    def report(self, method, child="", classname="org.apache.ratis.robustness.TestRegisterWithGrpc"):
-        self.reports.joinpath("TEST-" + classname + ".xml").write_text(
-            '<testsuite><testcase classname="' + classname + '" name="'
-            + method + '">' + child + '</testcase></testsuite>')
+    def write_report(self, cases, classname=None):
+        classname = classname or self.classname
+        suite = ET.Element("testsuite")
+        for method, status in cases:
+            case = ET.SubElement(suite, "testcase", {"classname": classname, "name": method})
+            if status:
+                ET.SubElement(case, status)
+        path = self.directory / f"TEST-{classname}.xml"
+        ET.ElementTree(suite).write(path, encoding="utf-8", xml_declaration=True)
+        return path
 
-    def test_empty_or_skipped_campaign_cannot_pass(self):
+    def write_pom(self, selections):
+        project = ET.Element("project", {"xmlns": "http://maven.apache.org/POM/4.0.0"})
+        profiles = ET.SubElement(project, "profiles")
+        for profile_id, selection in selections.items():
+            profile = ET.SubElement(profiles, "profile")
+            ET.SubElement(profile, "id").text = profile_id
+            properties = ET.SubElement(profile, "properties")
+            ET.SubElement(properties, "test").text = selection
+        path = self.directory / "pom.xml"
+        ET.ElementTree(project).write(path, encoding="utf-8", xml_declaration=True)
+        return path
+
+    def test_missing_report_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "missing"):
+            verify_results.verify(self.directory, self.required)
+
+    def test_empty_suite_is_rejected(self):
+        self.write_report([])
         with self.assertRaises(ValueError):
-            self.module.verify(self.reports, True)
-        self.report("testCampaign(int, Type, boolean)[1]", "<skipped/>")
-        with self.assertRaises(ValueError):
-            self.module.verify(self.reports, True)
+            verify_results.verify(self.directory, self.required)
 
-    def test_other_method_cannot_satisfy_stress(self):
-        self.report("testRegisters(Type, boolean, int)[1]")
-        with self.assertRaises(ValueError):
-            self.module.verify(self.reports, True)
+    def test_required_methods_must_all_execute(self):
+        for method in ("testRead", "testWrite"):
+            with self.subTest(method=method):
+                self.write_report([(method, None)])
+                with self.assertRaises(ValueError):
+                    verify_results.verify(self.directory, self.required)
 
-    def test_partially_skipped_campaign_cannot_pass(self):
-        self.report("testCampaign(int, Type, boolean)[1]")
-        path = self.reports / "TEST-org.apache.ratis.robustness.TestRegisterWithGrpc.xml"
+    def test_parameterized_and_plain_methods_are_accepted(self):
+        self.write_report([("testRead", None), ("testWrite(int)[1]", None), ("testWrite(int)[2]", None)])
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify_results.verify(self.directory, self.required)
+
+    def test_similarly_named_method_cannot_replace_a_required_method(self):
+        self.write_report([("testRead", None), ("testWriteSomethingElse", None)])
+        with self.assertRaises(ValueError):
+            verify_results.verify(self.directory, self.required)
+
+    def test_unsuccessful_cases_are_rejected(self):
+        for status in ("skipped", "failure", "error"):
+            with self.subTest(status=status):
+                self.write_report([("testRead", None), ("testWrite(int)[1]", None), ("testWrite(int)[2]", status)])
+                with self.assertRaisesRegex(ValueError, status):
+                    verify_results.verify(self.directory, self.required)
+
+    def test_unsuccessful_additional_method_is_rejected(self):
+        self.write_report([("testRead", None), ("testWrite", None), ("testAdditional", "skipped")])
+        with self.assertRaisesRegex(ValueError, "skipped"):
+            verify_results.verify(self.directory, self.required)
+
+    def test_report_with_a_different_classname_is_rejected(self):
+        path = self.write_report([("testRead", None), ("testWrite", None)])
         tree = ET.parse(path)
-        skipped = ET.SubElement(tree.getroot(), "testcase", {
-            "classname": "org.apache.ratis.robustness.TestRegisterWithGrpc",
-            "name": "testCampaign(int, Type, boolean)[2]"})
-        ET.SubElement(skipped, "skipped")
+        for case in tree.getroot():
+            case.set("classname", "example.TestOtherWorkload")
         tree.write(path)
         with self.assertRaises(ValueError):
-            self.module.verify(self.reports, True)
+            verify_results.verify(self.directory, self.required)
 
-    def test_executed_campaign_passes_but_failure_does_not(self):
-        self.report("testCampaign(int, Type, boolean)[1]")
-        self.module.verify(self.reports, True)
-        self.report("testCampaign(int, Type, boolean)[1]", "<failure/>")
-        with self.assertRaises(ValueError):
-            self.module.verify(self.reports, True)
+    def test_malformed_xml_is_rejected(self):
+        path = self.write_report([])
+        path.write_text("<testsuite>", encoding="utf-8")
+        with self.assertRaises(ET.ParseError):
+            verify_results.verify(self.directory, self.required)
 
-    def test_register_alone_cannot_satisfy_bounded_suite(self):
-        self.report("testRegisters(Type, boolean, int)[1]")
-        with self.assertRaises(ValueError):
-            self.module.verify(self.reports, False)
+    def test_class_selection_accepts_all_its_methods(self):
+        self.write_report([("testAnyMethod", None)])
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify_results.verify(self.directory, {self.classname: ()})
 
-    def test_bounded_suite_requires_campaign_and_concurrent_registers(self):
-        for name in ("TestClientHistory", "TestLinearizabilityChecker",
-                     "TestGrpcFaultInjection", "TestRobustnessWithProcesses"):
-            self.report("testExample", classname="org.apache.ratis.robustness." + name)
-        for name in ("TestRegisterStateMachine", "TestRegisterSnapshots"):
-            self.report("testExample", classname="org.apache.ratis.examples.register." + name)
-        self.report("testExample", classname="org.apache.ratis.grpc.TestRobustnessWithGrpc")
-        for method in ("testRegisters(Type, boolean, int)[1]", "testCampaign(int, Type, boolean)[1]"):
-            self.report(method)
+    def test_new_selected_class_requires_its_report(self):
+        self.write_report([("testRead", None), ("testWrite", None)])
+        self.required["example.TestNewWorkload"] = ()
+        with contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(ValueError):
-                self.module.verify(self.reports, False)
+                verify_results.verify(self.directory, self.required)
+            self.write_report([("testNewOperation", None)], classname="example.TestNewWorkload")
+            verify_results.verify(self.directory, self.required)
 
-    def test_bounded_suite_requires_example_register_tests(self):
-        for name in ("TestClientHistory", "TestLinearizabilityChecker",
-                     "TestGrpcFaultInjection", "TestRobustnessWithProcesses"):
-            self.report("testExample", classname="org.apache.ratis.robustness." + name)
-        self.report("testExample", classname="org.apache.ratis.grpc.TestRobustnessWithGrpc")
-        classname = "org.apache.ratis.robustness.TestRegisterWithGrpc"
-        suite = ET.Element("testsuite")
-        for method in ("testRegisters", "testCampaign"):
-            ET.SubElement(suite, "testcase", {"classname": classname, "name": method})
-        ET.ElementTree(suite).write(self.reports / ("TEST-" + classname + ".xml"))
-        for name in ("TestRegisterStateMachine", "TestRegisterSnapshots"):
-            with self.assertRaises(ValueError):
-                self.module.verify(self.reports, False)
-            self.report("testExample", classname="org.apache.ratis.examples.register." + name)
-        self.module.verify(self.reports, False)
-        self.report("testExample", "<skipped/>", "org.apache.ratis.examples.register.TestRegisterSnapshots")
+    def test_empty_selection_is_rejected(self):
         with self.assertRaises(ValueError):
-            self.module.verify(self.reports, False)
+            verify_results.verify(self.directory, {})
+
+    def test_maven_profiles_define_bounded_and_stress_selection(self):
+        pom = self.write_pom({
+            "robustness-tests": "example.TestFirst,\n example.TestSecond#testRead+testWrite",
+            "robustness-stress": "example.TestSecond#testWrite",
+        })
+        self.assertEqual({"example.TestFirst": (), "example.TestSecond": ("testRead", "testWrite")},
+                         verify_results.read_required_tests(pom, "bounded"))
+        self.assertEqual({"example.TestSecond": ("testWrite",)},
+                         verify_results.read_required_tests(pom, "stress"))
+
+    def test_new_maven_selection_is_used_without_python_changes(self):
+        pom = self.write_pom({"robustness-tests": "example.TestNewWorkload"})
+        required = verify_results.read_required_tests(pom, "bounded")
+        with self.assertRaises(ValueError):
+            verify_results.verify(self.directory, required)
+        self.write_report([("testNewOperation", None)], classname="example.TestNewWorkload")
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify_results.verify(self.directory, required)
+
+    def test_missing_maven_profile_is_rejected(self):
+        pom = self.write_pom({"robustness-tests": "example.TestWorkload"})
+        with self.assertRaises(ValueError):
+            verify_results.read_required_tests(pom, "stress")
+
+    def test_invalid_maven_selection_is_rejected(self):
+        for selection in ("", "example.TestWorkload#", "example.TestWorkload#testRead+", "**/Test*.java",
+                          "example.TestWorkload,example.TestWorkload"):
+            with self.subTest(selection=selection):
+                pom = self.write_pom({"robustness-tests": selection})
+                with self.assertRaises(ValueError):
+                    verify_results.read_required_tests(pom, "bounded")
 
 
 if __name__ == "__main__":

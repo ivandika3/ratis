@@ -43,7 +43,7 @@ done
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s ratis-robustness/src/test/python -p 'test_*.py'
 # Exclude stale reports from a previous local invocation when checking actual execution.
 rm -f "$ROOT"/ratis-robustness/target/surefire-reports/TEST-*.xml
-rm -f "$ROOT"/ratis-examples/target/surefire-reports/TEST-org.apache.ratis.examples.register.*.xml
+rm -f "$ROOT"/ratis-examples/target/surefire-reports/TEST-*.xml
 
 (
   cd "$ROOT/ratis-robustness/src/test/go"
@@ -74,15 +74,14 @@ rc=${PIPESTATUS[0]}
 set -e
 mkdir -p "$REPORT_DIR/surefire-reports"
 rm -f "$REPORT_DIR"/surefire-reports/TEST-*.xml
-for report in "$ROOT"/ratis-robustness/target/surefire-reports/*robustness* \
-    "$ROOT"/ratis-robustness/target/surefire-reports/*TestRobustnessWithGrpc* \
-    "$ROOT"/ratis-examples/target/surefire-reports/*org.apache.ratis.examples.register*; do
+for report in "$ROOT"/ratis-robustness/target/surefire-reports/* \
+    "$ROOT"/ratis-examples/target/surefire-reports/*; do
   if [[ -f "$report" ]]; then
     cp "$report" "$REPORT_DIR/surefire-reports/"
   fi
 done
 if [[ "$rc" == 0 ]]; then
-  python3 ratis-robustness/src/test/python/verify-results.py \
+  python3 ratis-robustness/src/test/python/verify_results.py \
     --reports "$REPORT_DIR/surefire-reports" --mode "$verify_mode" || rc=$?
 fi
 exit "$rc"

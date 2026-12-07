@@ -86,7 +86,7 @@ Each run has its own directory with source revision, seed, client identities, ca
 - `result.json` and `verdict.txt`: verdict and checking statistics.
 - `history.html`: interactive history/partial-linearization visualization, with fault/recovery annotations.
 - `checker-stdout.json` and `checker-stderr.log`: subprocess output.
-- `surefire-reports/` under the run report root: fresh Java test reports collected from both the robustness module and the register example tests.
+- `surefire-reports/` under the run report root: fresh Java test reports collected from the robustness and examples modules.
 
 Process runs also retain server logs and storage directories. A checker process exceeding its checking/reporting allowance is killed and marked inconclusive in `verdict.txt` and `checker-timeout.txt`. A harness failure records `harnessFailure` in history metadata; analysis may not have run, and must not be inferred to have passed.
 
@@ -138,19 +138,26 @@ Robustness report artifacts are retained for seven days. Stress runs have a 30-m
 Run that selection locally:
 
 ```bash
-dev-support/checks/robustness.sh -Dratis.robustness.stress=true \
-  '-Dtest=TestRegisterWithGrpc#testCampaign' -Dsurefire.failIfNoSpecifiedTests=false
+dev-support/checks/robustness.sh -Dratis.robustness.stress=true
 ```
 
 Register workload controls are `ratis.robustness.workers` (2–20), `ratis.robustness.operations` (10–300), `ratis.robustness.cycles` (campaign fault cycles, 3–12), and `ratis.robustness.rounds` (1–5). Provide at least four operations per cycle. The seed controls workload and fault choices; execution timing remains nondeterministic. The normal counter/process suites keep their existing three workers. The runner verifies nonzero execution of the designated robustness and register example Java suites and removes stale JUnit XML before invoking Maven, then validates the collected reports; use Maven directly for focused development selections.
 
 ## Development
 
+Required CI suites are selected by the `<test>` property in the root Maven profiles: `robustness-tests` for bounded runs and `robustness-stress` for stress runs. The Python execution check reads that same selection, so adding a required suite only requires updating Maven. Use fully qualified class names, optionally followed by `#method` or `#method+method`; a class without a method filter runs all its test methods. The verifier rejects missing reports, omitted selected methods, and skipped or unsuccessful cases.
+
 ```bash
 cd ratis-robustness/src/test/go
 go test -race ./...
 ```
 
-The adapter corpus includes ABA rejection/acceptance, incorrect register versions and CAS rejection payloads, independent keys, legal overlaps, stale reads, contradictory read ordering, duplicate increment results, pending/uncertain writes, execution after caller timeout, definitely failed writes, malformed inputs, reporting failures and checker cancellation. Java tests cover completion ordering, pending calls, cancellation with late replies, metadata escaping, malformed successful payloads, tool errors, invalid histories and replay. The Python result-guard tests reject absent or partially skipped campaigns, failed cases and omitted test methods.
+Run the Python verifier tests from the repository root:
+
+```bash
+python3 -m unittest discover -s ratis-robustness/src/test/python -p 'test_*.py'
+```
+
+The adapter corpus includes ABA rejection/acceptance, incorrect register versions and CAS rejection payloads, independent keys, legal overlaps, stale reads, contradictory read ordering, duplicate increment results, pending/uncertain writes, execution after caller timeout, definitely failed writes, malformed inputs, reporting failures and checker cancellation. Java tests cover completion ordering, pending calls, cancellation with late replies, metadata escaping, malformed successful payloads, tool errors, invalid histories and replay. Python verifier tests cover missing suites and methods, skipped or unsuccessful cases, malformed reports, and changes to Maven test selection.
 
 Porcupine is MIT-licensed; the Ratis adapter is Apache-2.0. The runner includes Ratis, Porcupine and Go license notices with its generated checker/report artifacts. Retain those notices when redistributing the binary.

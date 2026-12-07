@@ -81,5 +81,5 @@ jobs:
       java-version: '17'
       ref: ${{ inputs.ref }}
       robustness-seed: ${{ inputs.seed || github.run_id }}
-      script-args: -Dratis.robustness.stress=true -Dtest=TestRegisterWithGrpc#testCampaign -Dsurefire.failIfNoSpecifiedTests=false
+      script-args: -Dratis.robustness.stress=true
       timeout-minutes: 30
