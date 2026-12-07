@@ -25,7 +25,6 @@ The robustness suite records concurrent public `RaftClient` calls and checks the
 - `src/test/java`: workloads, client history recording, fault injection, process orchestration and Java-to-checker bridge.
 - `src/test/go`: independently runnable Porcupine checker, sequential models and replay tests.
 - `src/test/python`: required-execution result guard and its tests.
-- `docs`: original integration research and course comparison.
 
 The counter and versioned register applications, including their focused semantics and recovery tests, live in `ratis-examples`. This module depends on those examples and existing common/server/gRPC test jars. No other module depends on the robustness harness.
 
@@ -154,4 +153,4 @@ go test -race ./...
 
 The adapter corpus includes ABA rejection/acceptance, incorrect register versions and CAS rejection payloads, independent keys, legal overlaps, stale reads, contradictory read ordering, duplicate increment results, pending/uncertain writes, execution after caller timeout, definitely failed writes, malformed inputs, reporting failures and checker cancellation. Java tests cover completion ordering, pending calls, cancellation with late replies, metadata escaping, malformed successful payloads, tool errors, invalid histories and replay. The Python result-guard tests reject absent or partially skipped campaigns, failed cases and omitted test methods.
 
-The design/research background is in [the integration plan](docs/linearizability-checker-plan.md). Porcupine is MIT-licensed; the Ratis adapter is Apache-2.0. The runner includes Ratis, Porcupine and Go license notices with its generated checker/report artifacts. Retain those notices when redistributing the binary.
+Porcupine is MIT-licensed; the Ratis adapter is Apache-2.0. The runner includes Ratis, Porcupine and Go license notices with its generated checker/report artifacts. Retain those notices when redistributing the binary.
