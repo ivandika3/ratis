@@ -202,6 +202,19 @@ public class TestRegisterStateMachine extends BaseTest {
   }
 
   @Test
+  public void testRequestFactoriesRejectInvalidArguments() {
+    assertThrows(IllegalArgumentException.class, () -> RegisterStateMachine.Request.get(""));
+    assertThrows(IllegalArgumentException.class, () -> RegisterStateMachine.Request.put("", "A"));
+    assertThrows(IllegalArgumentException.class, () -> RegisterStateMachine.Request.cas("", "A", 0));
+    assertThrows(IllegalArgumentException.class, () -> RegisterStateMachine.Request.cas("x", "A", -1));
+    assertThrows(NullPointerException.class, () -> RegisterStateMachine.Request.get(null));
+    assertThrows(NullPointerException.class, () -> RegisterStateMachine.Request.put(null, "A"));
+    assertThrows(NullPointerException.class, () -> RegisterStateMachine.Request.cas(null, "A", 0));
+    assertThrows(NullPointerException.class, () -> RegisterStateMachine.Request.put("x", null));
+    assertThrows(NullPointerException.class, () -> RegisterStateMachine.Request.cas("x", null, 0));
+  }
+
+  @Test
   public void testRequestsRejectUnpairedSurrogates() {
     final String high = String.valueOf((char)0xd800);
     final String low = String.valueOf((char)0xdc00);

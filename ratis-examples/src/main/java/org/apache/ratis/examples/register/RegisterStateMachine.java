@@ -63,14 +63,11 @@ public class RegisterStateMachine extends BaseStateMachine {
 
     private Request(String function, String key, String value, Long version) {
       this.function = function;
-      this.key = Objects.requireNonNull(key, "key");
+      this.key = validateString(key, "key");
       this.value = value;
       this.version = version;
-      if (key.isEmpty() || !("get".equals(function) || "put".equals(function) || "cas".equals(function))
-          || ("get".equals(function) != (value == null)) || ("cas".equals(function) != (version != null))
-          || (version != null && version < 0) || !StandardCharsets.UTF_8.newEncoder().canEncode(key)
-          || (value != null && !StandardCharsets.UTF_8.newEncoder().canEncode(value))) {
-        throw new IllegalArgumentException("Invalid register request");
+      if (key.isEmpty()) {
+        throw new IllegalArgumentException("Register key must not be empty");
       }
     }
 
@@ -79,11 +76,14 @@ public class RegisterStateMachine extends BaseStateMachine {
     }
 
     public static Request put(String key, String value) {
-      return new Request("put", key, Objects.requireNonNull(value, "value"), null);
+      return new Request("put", key, validateString(value, "value"), null);
     }
 
     public static Request cas(String key, String value, long version) {
-      return new Request("cas", key, Objects.requireNonNull(value, "value"), version);
+      if (version < 0) {
+        throw new IllegalArgumentException("Register version must be nonnegative");
+      }
+      return new Request("cas", key, validateString(value, "value"), version);
     }
 
     public String getFunction() {
@@ -127,6 +127,14 @@ public class RegisterStateMachine extends BaseStateMachine {
       } catch (RuntimeException e) {
         throw new IllegalArgumentException("Malformed register request", e);
       }
+    }
+
+    private static String validateString(String value, String field) {
+      Objects.requireNonNull(value, field);
+      if (!StandardCharsets.UTF_8.newEncoder().canEncode(value)) {
+        throw new IllegalArgumentException("Register " + field + " must contain well-formed Unicode");
+      }
+      return value;
     }
 
     private static String getString(JsonObject json, String field) {
