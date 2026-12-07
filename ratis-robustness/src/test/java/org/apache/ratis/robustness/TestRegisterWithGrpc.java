@@ -17,6 +17,7 @@
  */
 package org.apache.ratis.robustness;
 
+import org.apache.ratis.examples.register.RegisterStateMachine;
 import org.apache.ratis.BaseTest;
 import org.apache.ratis.RaftTestUtil;
 import org.apache.ratis.client.RaftClient;

@@ -15,10 +15,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.ratis.robustness;
+package org.apache.ratis.examples.register;
 
 import org.apache.ratis.io.MD5Hash;
 import org.apache.ratis.protocol.Message;
+import org.apache.ratis.protocol.RaftClientRequest;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.protocol.TermIndex;
@@ -29,22 +30,28 @@ import org.apache.ratis.statemachine.impl.BaseStateMachine;
 import org.apache.ratis.statemachine.impl.SimpleStateMachineStorage;
 import org.apache.ratis.statemachine.impl.SingleFileSnapshotInfo;
 import org.apache.ratis.thirdparty.com.google.gson.Gson;
+import org.apache.ratis.thirdparty.com.google.gson.JsonElement;
 import org.apache.ratis.thirdparty.com.google.gson.JsonObject;
 import org.apache.ratis.thirdparty.com.google.gson.JsonParser;
 import org.apache.ratis.util.AtomicFileOutputStream;
+import org.apache.ratis.util.JavaUtils;
 import org.apache.ratis.util.MD5FileUtil;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 
-/** Test-only independent registers with atomic per-key version checks and durable snapshots. */
+/** Independent string registers with atomic per-key version checks and durable snapshots. */
 public class RegisterStateMachine extends BaseStateMachine {
   private static final Gson GSON = new Gson();
 
@@ -61,7 +68,8 @@ public class RegisterStateMachine extends BaseStateMachine {
       this.version = version;
       if (key.isEmpty() || !("get".equals(function) || "put".equals(function) || "cas".equals(function))
           || ("get".equals(function) != (value == null)) || ("cas".equals(function) != (version != null))
-          || (version != null && version < 0)) {
+          || (version != null && version < 0) || !StandardCharsets.UTF_8.newEncoder().canEncode(key)
+          || (value != null && !StandardCharsets.UTF_8.newEncoder().canEncode(value))) {
         throw new IllegalArgumentException("Invalid register request");
       }
     }
@@ -86,15 +94,47 @@ public class RegisterStateMachine extends BaseStateMachine {
       return Message.valueOf(GSON.toJson(this));
     }
 
-    JsonObject inputJson() {
-      final JsonObject input = GSON.toJsonTree(this).getAsJsonObject();
-      input.remove("function");
-      return input;
+    static Request parse(Message message) {
+      try {
+        if (!message.getContent().isValidUtf8()) {
+          throw new IllegalArgumentException("Register request is not UTF-8");
+        }
+        final JsonObject json = JsonParser.parseString(message.getContent().toStringUtf8()).getAsJsonObject();
+        final String function = getString(json, "function");
+        final String key = getString(json, "key");
+        switch (function) {
+        case "get":
+          if (json.size() == 2) {
+            return get(key);
+          }
+          break;
+        case "put":
+          if (json.size() == 3) {
+            return put(key, getString(json, "value"));
+          }
+          break;
+        case "cas":
+          final JsonElement version = json.get("version");
+          if (json.size() == 4 && version != null && version.isJsonPrimitive()
+              && version.getAsJsonPrimitive().isNumber()) {
+            return cas(key, getString(json, "value"), version.getAsBigDecimal().longValueExact());
+          }
+          break;
+        default:
+          break;
+        }
+        throw new IllegalArgumentException("Invalid register request fields");
+      } catch (RuntimeException e) {
+        throw new IllegalArgumentException("Malformed register request", e);
+      }
     }
 
-    static Request parse(Message message) {
-      final Request parsed = GSON.fromJson(message.getContent().toStringUtf8(), Request.class);
-      return new Request(parsed.function, parsed.key, parsed.value, parsed.version);
+    private static String getString(JsonObject json, String field) {
+      final JsonElement value = json.get(field);
+      if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
+        throw new IllegalArgumentException("Register request requires string " + field);
+      }
+      return value.getAsString();
     }
   }
 
@@ -123,10 +163,6 @@ public class RegisterStateMachine extends BaseStateMachine {
 
     public Message toMessage() {
       return Message.valueOf(GSON.toJson(this));
-    }
-
-    JsonObject toJson() {
-      return GSON.toJsonTree(this).getAsJsonObject();
     }
 
     public static Reply parse(Message message) {
@@ -167,14 +203,15 @@ public class RegisterStateMachine extends BaseStateMachine {
       if (digest != null) {
         MD5FileUtil.verifySavedMD5(file, digest);
       }
-      try (DataInputStream in = new DataInputStream(Files.newInputStream(file.toPath()))) {
+      final long size = Files.size(file.toPath());
+      try (DataInputStream in = new DataInputStream(new BufferedInputStream(Files.newInputStream(file.toPath())))) {
         final int count = in.readInt();
-        if (count < 0 || count > 10000) {
+        if (count < 0) {
           throw new IOException("Invalid register snapshot size");
         }
         for (int i = 0; i < count; i++) {
-          final String key = in.readUTF();
-          final String value = in.readUTF();
+          final String key = readString(in, size);
+          final String value = readString(in, size);
           final long version = in.readLong();
           if (key.isEmpty() || version <= 0 || registers.put(key, new Reply(value, version, true)) != null) {
             throw new IOException("Invalid register snapshot entry");
@@ -192,6 +229,19 @@ public class RegisterStateMachine extends BaseStateMachine {
   @Override
   public SimpleStateMachineStorage getStateMachineStorage() {
     return storage;
+  }
+
+  @Override
+  public TransactionContext startTransaction(RaftClientRequest request) throws IOException {
+    final TransactionContext transaction = super.startTransaction(request);
+    try {
+      if ("get".equals(Request.parse(request.getMessage()).function)) {
+        throw new IllegalArgumentException("Get must use query");
+      }
+    } catch (RuntimeException e) {
+      transaction.setException(e);
+    }
+    return transaction;
   }
 
   @Override
@@ -214,27 +264,48 @@ public class RegisterStateMachine extends BaseStateMachine {
 
   @Override
   public synchronized CompletableFuture<Message> query(Message message) {
-    final Request request = Request.parse(message);
-    if (!"get".equals(request.function)) {
-      throw new IllegalArgumentException("Only Get can use query");
+    try {
+      final Request request = Request.parse(message);
+      if (!"get".equals(request.function)) {
+        throw new IllegalArgumentException("Only Get can use query");
+      }
+      return CompletableFuture.completedFuture(
+          registers.getOrDefault(request.key, new Reply("", 0, true)).toMessage());
+    } catch (RuntimeException e) {
+      return JavaUtils.completeExceptionally(e);
     }
-    return CompletableFuture.completedFuture(registers.getOrDefault(request.key, new Reply("", 0, true)).toMessage());
   }
 
   @Override
   public synchronized long takeSnapshot() throws IOException {
     final TermIndex applied = getLastAppliedTermIndex();
     final File file = storage.getSnapshotFile(applied.getTerm(), applied.getIndex());
-    try (DataOutputStream out = new DataOutputStream(new AtomicFileOutputStream(file))) {
+    try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new AtomicFileOutputStream(file)))) {
       out.writeInt(registers.size());
       for (Map.Entry<String, Reply> entry : registers.entrySet()) {
-        out.writeUTF(entry.getKey());
-        out.writeUTF(entry.getValue().value);
+        writeString(out, entry.getKey());
+        writeString(out, entry.getValue().value);
         out.writeLong(entry.getValue().version);
       }
     }
     final MD5Hash digest = MD5FileUtil.computeAndSaveMd5ForFile(file);
     storage.updateLatestSnapshot(new SingleFileSnapshotInfo(new FileInfo(file.toPath(), digest), applied));
     return applied.getIndex();
+  }
+
+  private static void writeString(DataOutputStream out, String value) throws IOException {
+    final byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+    out.writeInt(bytes.length);
+    out.write(bytes);
+  }
+
+  private static String readString(DataInputStream in, long snapshotSize) throws IOException {
+    final int length = in.readInt();
+    if (length < 0 || length > snapshotSize) {
+      throw new IOException("Invalid register snapshot string length");
+    }
+    final byte[] bytes = new byte[length];
+    in.readFully(bytes);
+    return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
   }
 }

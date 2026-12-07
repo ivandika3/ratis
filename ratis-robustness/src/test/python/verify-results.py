@@ -27,8 +27,10 @@ def verify(directory, stress):
                 ("testCampaign",) if stress else ("testRegisters", "testCampaign")}
     if not stress:
         required.update({"org.apache.ratis.robustness." + name: ("",) for name in (
-            "TestClientHistory", "TestRegisterStateMachine", "TestLinearizabilityChecker",
+            "TestClientHistory", "TestLinearizabilityChecker",
             "TestGrpcFaultInjection", "TestRobustnessWithProcesses")})
+        required.update({"org.apache.ratis.examples.register." + name: ("",) for name in (
+            "TestRegisterStateMachine", "TestRegisterSnapshots")})
         required["org.apache.ratis.grpc.TestRobustnessWithGrpc"] = ("",)
     for classname, methods in required.items():
         path = directory / ("TEST-" + classname + ".xml")
@@ -45,7 +47,7 @@ def verify(directory, stress):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reports", type=Path, default=Path("ratis-robustness/target/surefire-reports"))
+    parser.add_argument("--reports", type=Path, default=Path("target/robustness/surefire-reports"))
     parser.add_argument("--mode", choices=("bounded", "stress"), default="bounded")
     args = parser.parse_args()
     try:

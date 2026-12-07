@@ -17,9 +17,11 @@
  */
 package org.apache.ratis.robustness;
 
+import org.apache.ratis.examples.register.RegisterStateMachine;
 import org.apache.ratis.protocol.Message;
 import org.apache.ratis.thirdparty.com.google.gson.JsonElement;
 import org.apache.ratis.thirdparty.com.google.gson.JsonObject;
+import org.apache.ratis.thirdparty.com.google.gson.JsonParser;
 
 /** History payloads for independent versioned registers. */
 public final class RegisterHistoryAdapter
@@ -49,7 +51,9 @@ public final class RegisterHistoryAdapter
 
   @Override
   public JsonElement encodeInput(RegisterStateMachine.Request request) {
-    return request.inputJson();
+    final JsonObject input = JsonParser.parseString(request.toMessage().getContent().toStringUtf8()).getAsJsonObject();
+    input.remove("function");
+    return input;
   }
 
   @Override
@@ -59,6 +63,10 @@ public final class RegisterHistoryAdapter
 
   @Override
   public JsonElement encodeOutput(RegisterStateMachine.Reply reply) {
-    return reply.toJson();
+    final JsonObject output = new JsonObject();
+    output.addProperty("value", reply.getValue());
+    output.addProperty("version", reply.getVersion());
+    output.addProperty("success", reply.isSuccess());
+    return output;
   }
 }

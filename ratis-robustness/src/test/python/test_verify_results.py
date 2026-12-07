@@ -72,14 +72,35 @@ class VerifyResultsTest(unittest.TestCase):
             self.module.verify(self.reports, False)
 
     def test_bounded_suite_requires_campaign_and_concurrent_registers(self):
-        for name in ("TestClientHistory", "TestRegisterStateMachine", "TestLinearizabilityChecker",
+        for name in ("TestClientHistory", "TestLinearizabilityChecker",
                      "TestGrpcFaultInjection", "TestRobustnessWithProcesses"):
             self.report("testExample", classname="org.apache.ratis.robustness." + name)
+        for name in ("TestRegisterStateMachine", "TestRegisterSnapshots"):
+            self.report("testExample", classname="org.apache.ratis.examples.register." + name)
         self.report("testExample", classname="org.apache.ratis.grpc.TestRobustnessWithGrpc")
         for method in ("testRegisters(Type, boolean, int)[1]", "testCampaign(int, Type, boolean)[1]"):
             self.report(method)
             with self.assertRaises(ValueError):
                 self.module.verify(self.reports, False)
+
+    def test_bounded_suite_requires_example_register_tests(self):
+        for name in ("TestClientHistory", "TestLinearizabilityChecker",
+                     "TestGrpcFaultInjection", "TestRobustnessWithProcesses"):
+            self.report("testExample", classname="org.apache.ratis.robustness." + name)
+        self.report("testExample", classname="org.apache.ratis.grpc.TestRobustnessWithGrpc")
+        classname = "org.apache.ratis.robustness.TestRegisterWithGrpc"
+        suite = ET.Element("testsuite")
+        for method in ("testRegisters", "testCampaign"):
+            ET.SubElement(suite, "testcase", {"classname": classname, "name": method})
+        ET.ElementTree(suite).write(self.reports / ("TEST-" + classname + ".xml"))
+        for name in ("TestRegisterStateMachine", "TestRegisterSnapshots"):
+            with self.assertRaises(ValueError):
+                self.module.verify(self.reports, False)
+            self.report("testExample", classname="org.apache.ratis.examples.register." + name)
+        self.module.verify(self.reports, False)
+        self.report("testExample", "<skipped/>", "org.apache.ratis.examples.register.TestRegisterSnapshots")
+        with self.assertRaises(ValueError):
+            self.module.verify(self.reports, False)
 
 
 if __name__ == "__main__":

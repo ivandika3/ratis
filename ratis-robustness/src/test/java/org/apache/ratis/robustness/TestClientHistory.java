@@ -17,6 +17,7 @@
  */
 package org.apache.ratis.robustness;
 
+import org.apache.ratis.examples.register.RegisterStateMachine;
 import org.apache.ratis.protocol.ClientId;
 import org.apache.ratis.protocol.Message;
 import org.apache.ratis.robustness.CounterHistoryAdapter.Operation;

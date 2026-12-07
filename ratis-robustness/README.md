@@ -27,7 +27,7 @@ The robustness suite records concurrent public `RaftClient` calls and checks the
 - `src/test/python`: required-execution result guard and its tests.
 - `docs`: original integration research and course comparison.
 
-The module depends on the example application and existing common/server/gRPC test jars. No other module depends on the robustness harness.
+The counter and versioned register applications, including their focused semantics and recovery tests, live in `ratis-examples`. This module depends on those examples and existing common/server/gRPC test jars. No other module depends on the robustness harness.
 
 ## Run
 
@@ -64,7 +64,7 @@ The 48-case counter mini-cluster suite runs concurrent increments and leader/fol
 
 The 18-case process suite uses the example counter and covers all three read-index types and both lease settings. Crash cases independently select log-only or snapshot recovery. It uses three child JVMs with independent durable storage and keeps the recorder in the parent. It terminates a leader forcibly, recovers it, then terminates and recovers all servers. It covers log recovery and snapshot recovery, verifying the loaded snapshot index in each recovered child. On Linux/macOS it also suspends a leader with `SIGSTOP`, commits a write on a replacement leader, and reads the resumed former leader with leases enabled and disabled. Cleanup always terminates the child JVMs. The Java sources remain compatible with the project's Java 8 baseline.
 
-The counter is initially zero: `increment` returns the new value and `query` returns the current value. The register fixture has independent keys, each initially value `""`, version `0`:
+The counter is initially zero: `increment` returns the new value and `query` returns the current value. The register example has independent keys, each initially value `""`, version `0`:
 
 | Operation | Result and state transition |
 | --- | --- |
@@ -87,6 +87,7 @@ Each run has its own directory with source revision, seed, client identities, ca
 - `result.json` and `verdict.txt`: verdict and checking statistics.
 - `history.html`: interactive history/partial-linearization visualization, with fault/recovery annotations.
 - `checker-stdout.json` and `checker-stderr.log`: subprocess output.
+- `surefire-reports/` under the run report root: fresh Java test reports collected from both the robustness module and the register example tests.
 
 Process runs also retain server logs and storage directories. A checker process exceeding its checking/reporting allowance is killed and marked inconclusive in `verdict.txt` and `checker-timeout.txt`. A harness failure records `harnessFailure` in history metadata; analysis may not have run, and must not be inferred to have passed.
 
@@ -142,7 +143,7 @@ dev-support/checks/robustness.sh -Dratis.robustness.stress=true \
   '-Dtest=TestRegisterWithGrpc#testCampaign' -Dsurefire.failIfNoSpecifiedTests=false
 ```
 
-Register workload controls are `ratis.robustness.workers` (2–20), `ratis.robustness.operations` (10–300), `ratis.robustness.cycles` (campaign fault cycles, 3–12), and `ratis.robustness.rounds` (1–5). Provide at least four operations per cycle. The seed controls workload and fault choices; execution timing remains nondeterministic. The normal counter/process suites keep their existing three workers. The runner verifies nonzero execution of the designated Java suites and removes stale JUnit XML before invoking Maven; use Maven directly for focused development selections.
+Register workload controls are `ratis.robustness.workers` (2–20), `ratis.robustness.operations` (10–300), `ratis.robustness.cycles` (campaign fault cycles, 3–12), and `ratis.robustness.rounds` (1–5). Provide at least four operations per cycle. The seed controls workload and fault choices; execution timing remains nondeterministic. The normal counter/process suites keep their existing three workers. The runner verifies nonzero execution of the designated robustness and register example Java suites and removes stale JUnit XML before invoking Maven, then validates the collected reports; use Maven directly for focused development selections.
 
 ## Development
 
