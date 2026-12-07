@@ -77,8 +77,13 @@ func counterAdapter(initial json.RawMessage) (modelAdapter, error) {
 }
 
 func counterModel(initial int64) porcupine.Model {
+	// A timeout or lost reply can leave an increment's outcome unknown: it may have
+	// taken effect or left the counter unchanged. Track both possible states.
 	model := porcupine.NondeterministicModel{
+		// Start with the recorded initial counter value.
 		Init: func() []interface{} { return []interface{}{initial} },
+		// Check replies and return legal next states; uncertain increments may or may not take effect.
+		// Stop checking when the context is canceled.
 		StepContext: func(ctx context.Context, state, input, output interface{}) []interface{} {
 			if ctx.Err() != nil {
 				return nil
@@ -107,10 +112,15 @@ func counterModel(initial int64) porcupine.Model {
 			}
 			return nil
 		},
-		Equal:                     func(a, b interface{}) bool { return a.(int64) == b.(int64) },
-		Hash:                      func(state interface{}) uint64 { return uint64(state.(int64)) },
-		DescribeOperation:         describeOperation,
-		DescribeState:             func(state interface{}) string { return fmt.Sprint(state) },
+		// Counter states are equal when their values match.
+		Equal: func(a, b interface{}) bool { return a.(int64) == b.(int64) },
+		// Speed up state comparisons; equal states must have equal hashes.
+		Hash: func(state interface{}) uint64 { return uint64(state.(int64)) },
+		// Label requests, replies and outcomes in the HTML report.
+		DescribeOperation: describeOperation,
+		// Show the counter value in the HTML report.
+		DescribeState: func(state interface{}) string { return fmt.Sprint(state) },
+		// Show original operation details, including the call ID, in the HTML report.
 		DescribeOperationMetadata: describeOperationMetadata,
 	}
 	return model.ToModel()

@@ -106,7 +106,10 @@ func registerAdapter(initial json.RawMessage) (modelAdapter, error) {
 }
 
 func registerModel() porcupine.Model {
+	// A timeout or lost reply can leave a write's outcome unknown: it may have taken
+	// effect or left the register unchanged. Track both possibilities, enforcing CAS conditions.
 	model := porcupine.NondeterministicModel{
+		// Check each key separately because no operation spans keys.
 		Partition: func(history []porcupine.Operation) [][]porcupine.Operation {
 			byKey := make(map[string][]porcupine.Operation)
 			for _, op := range history {
@@ -124,7 +127,10 @@ func registerModel() porcupine.Model {
 			}
 			return parts
 		},
+		// Start each key with an empty value and version zero.
 		Init: func() []interface{} { return []interface{}{registerState{}} },
+		// Check replies and return legal next states; uncertain writes must still obey CAS conditions.
+		// Stop checking when the context is canceled.
 		StepContext: func(ctx context.Context, state, input, output interface{}) []interface{} {
 			if ctx.Err() != nil {
 				return nil
@@ -160,7 +166,9 @@ func registerModel() porcupine.Model {
 			}
 			return []interface{}{next}
 		},
+		// Register states are equal when both their value and version match.
 		Equal: func(a, b interface{}) bool { return a.(registerState) == b.(registerState) },
+		// Speed up state comparisons; equal states must have equal hashes.
 		Hash: func(state interface{}) uint64 {
 			s := state.(registerState)
 			h := uint64(s.Version)
@@ -169,11 +177,14 @@ func registerModel() porcupine.Model {
 			}
 			return h
 		},
+		// Show the value and version in the HTML report.
 		DescribeState: func(state interface{}) string {
 			s := state.(registerState)
 			return fmt.Sprintf("%q @ %d", s.Value, s.Version)
 		},
-		DescribeOperation:         describeOperation,
+		// Label requests, replies and outcomes in the HTML report.
+		DescribeOperation: describeOperation,
+		// Show original operation details, including the call ID, in the HTML report.
 		DescribeOperationMetadata: describeOperationMetadata,
 	}
 	return model.ToModel()
