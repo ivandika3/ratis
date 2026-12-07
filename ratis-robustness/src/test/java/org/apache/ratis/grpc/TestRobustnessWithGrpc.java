@@ -71,67 +71,86 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** Whole-history validation under concurrent traffic and controlled cluster disruptions. */
 @EnabledIfSystemProperty(named = "ratis.robustness.enabled", matches = "true")
 public class TestRobustnessWithGrpc extends BaseTest {
-  enum Scenario {
-    NONE, LEADER_ISOLATION, FOLLOWER_ISOLATION, QUORUM_LOSS, LEADER_RESTART, SNAPSHOT_RESTART, SNAPSHOT_INSTALLATION,
+  private static final int WORKER_COUNT = 3;
+
+  /** The disruption to exercise */
+  enum FaultScenario {
+    /** Run concurrent reads and writes without injecting a fault. */
+    NONE,
+
+    /** Isolate the leader until a replacement is elected, then reconnect it. */
+    LEADER_ISOLATION,
+
+    /** Isolate one follower while the remaining servers process traffic, then reconnect it. */
+    FOLLOWER_ISOLATION,
+
+    /** Block both followers until a write reports failure, then restore quorum. */
+    QUORUM_LOSS,
+
+    /** Stop the leader, wait for a new leader, then restart the stopped server. */
+    LEADER_RESTART,
+
+    /** Snapshot the leader before stopping it, then restart it and verify snapshot recovery. */
+    SNAPSHOT_RESTART,
+
+    /** Stop a follower, snapshot and purge the leader's log, then restart it to verify snapshot installation. */
+    SNAPSHOT_INSTALLATION,
+
+    /** Add two peers, verify traffic while catch-up is blocked, then finish the configuration change. */
     MEMBERSHIP_CHANGE
   }
 
-  static Stream<Arguments> readModes() {
-    return Stream.of(Type.values()).flatMap(type -> Stream.of(false, true).map(lease -> Arguments.of(type, lease)));
+  /** Every read-index type with leader leases disabled and enabled; all reads are linearizable. */
+  static Stream<Arguments> linearizableReadConfigurations() {
+    return Stream.of(Type.values()).flatMap(readIndexType -> Stream.of(false, true)
+        .map(leaderLeaseEnabled -> Arguments.of(readIndexType, leaderLeaseEnabled)));
   }
 
-  static Stream<Arguments> faultModes() {
-    return Stream.of(Scenario.values()).filter(scenario -> scenario != Scenario.NONE)
-        .flatMap(scenario -> Stream.of(Type.values()).flatMap(type ->
-            Stream.of(false, true).map(lease -> Arguments.of(scenario, type, lease))));
+  /** Each injected fault runs with every linearizable read configuration. */
+  static Stream<Arguments> faultConfigurations() {
+    return Stream.of(FaultScenario.values()).filter(scenario -> scenario != FaultScenario.NONE)
+        .flatMap(scenario -> Stream.of(Type.values()).flatMap(readIndexType -> Stream.of(false, true)
+            .map(leaderLeaseEnabled -> Arguments.of(scenario, readIndexType, leaderLeaseEnabled))));
   }
 
-  @ParameterizedTest(name = "{0}, lease={1}")
-  @MethodSource("readModes")
-  public void testReadModes(Type type, boolean lease) throws Exception {
-    run(Scenario.NONE, type, lease);
+  @ParameterizedTest(name = "readIndex={0}, leaderLeaseEnabled={1}")
+  @MethodSource("linearizableReadConfigurations")
+  public void testLinearizableReads(Type readIndexType, boolean leaderLeaseEnabled) throws Exception {
+    runScenario(FaultScenario.NONE, readIndexType, leaderLeaseEnabled);
   }
 
-  @ParameterizedTest(name = "{0}, {1}, lease={2}")
-  @MethodSource("faultModes")
-  public void testFaults(Scenario scenario, Type type, boolean lease) throws Exception {
-    run(scenario, type, lease);
+  @ParameterizedTest(name = "{0}, readIndex={1}, leaderLeaseEnabled={2}")
+  @MethodSource("faultConfigurations")
+  public void testLinearizableReadsWithFaults(FaultScenario scenario, Type readIndexType, boolean leaderLeaseEnabled)
+      throws Exception {
+    runScenario(scenario, readIndexType, leaderLeaseEnabled);
   }
 
   private static RaftClient client(MiniRaftCluster cluster) {
     return cluster.createClient(RetryPolicies.retryUpToMaximumCountWithFixedSleep(4, HUNDRED_MILLIS));
   }
 
-  private static CompletableFuture<Long> send(ClientHistory<Operation, Long> history, int worker, RaftClient client, boolean write,
-      RaftPeerId peer) {
-    return history.record(worker, client.getId().toString(), write? Operation.INCREMENT : Operation.QUERY,
-        peer == null? "leader" : peer.toString(), () -> write? client.async().send(CounterCommand.INCREMENT.getMessage())
-            : client.async().sendReadOnly(CounterCommand.GET.getMessage(), peer));
+  private static CompletableFuture<Long> send(ClientHistory<Operation, Long> history, int worker, RaftClient client,
+      Operation operation, RaftPeerId peer) {
+    return history.record(worker, client.getId().toString(), operation,
+        peer == null? "leader" : peer.toString(), () -> {
+          switch (operation) {
+          case INCREMENT:
+            return client.async().send(CounterCommand.INCREMENT.getMessage());
+          case QUERY:
+            return client.async().sendReadOnly(CounterCommand.GET.getMessage(), peer);
+          default:
+            throw new IllegalArgumentException("Unsupported counter operation: " + operation);
+          }
+        });
   }
 
-  private void run(Scenario scenario, Type type, boolean lease) throws Exception {
-    final LinearizabilityChecker checker = LinearizabilityChecker.fromSystemProperties();
-    final long seed = Long.getLong("ratis.robustness.seed", 1);
-    final int count = Integer.getInteger("ratis.robustness.operations", 30);
-    assertTrue(count >= 10 && count <= 1000, "operations per worker must be between 10 and 1000");
-    final Path report = Paths.get(System.getProperty("ratis.robustness.reports", "target/robustness/histories"))
-        .resolve(scenario + "-" + type + "-lease" + lease + "-seed" + seed + "-" + UUID.randomUUID());
-    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
-    history.putMetadata("seed", Long.toString(seed));
-    history.putMetadata("scenario", scenario.toString());
-    history.putMetadata("readIndex", type.toString());
-    history.putMetadata("leaderLease", Boolean.toString(lease));
-    history.putMetadata("operationsPerWorker", Integer.toString(count));
-    history.putMetadata("workers", "3");
-    history.putMetadata("retryPolicy", "4 attempts, 100ms sleep, 1s request timeout");
-    history.putMetadata("revision", System.getProperty("ratis.robustness.revision", "unknown"));
-    history.putMetadata("workingTreeDirty", System.getProperty("ratis.robustness.dirty", "unknown"));
-    history.putMetadata("javaVersion", System.getProperty("java.version"));
+  private static RaftProperties createProperties(Type readIndexType, boolean leaderLeaseEnabled) {
     final RaftProperties properties = new RaftProperties();
     properties.setClass(MiniRaftCluster.STATEMACHINE_CLASS_KEY, CounterStateMachine.class, StateMachine.class);
     RaftServerConfigKeys.Read.setOption(properties, RaftServerConfigKeys.Read.Option.LINEARIZABLE);
-    RaftServerConfigKeys.Read.ReadIndex.setType(properties, type);
-    RaftServerConfigKeys.Read.setLeaderLeaseEnabled(properties, lease);
+    RaftServerConfigKeys.Read.ReadIndex.setType(properties, readIndexType);
+    RaftServerConfigKeys.Read.setLeaderLeaseEnabled(properties, leaderLeaseEnabled);
     RaftClientConfigKeys.Async.Experimental.setSendDummyRequest(properties, true);
     RaftClientConfigKeys.Rpc.setRequestTimeout(properties, ONE_SECOND);
     RaftServerConfigKeys.Snapshot.setAutoTriggerEnabled(properties, false);
@@ -142,11 +161,42 @@ public class TestRobustnessWithGrpc extends BaseTest {
     RaftServerConfigKeys.Log.setPurgeUptoSnapshotIndex(properties, true);
     RaftServerConfigKeys.Log.setSegmentSizeMax(properties, SizeInBytes.valueOf("1KB"));
     RaftServerConfigKeys.Log.setPreallocatedSize(properties, SizeInBytes.valueOf("1KB"));
+    return properties;
+  }
+
+  private static ClientHistory<Operation, Long> createHistory(FaultScenario scenario, Type readIndexType,
+      boolean leaderLeaseEnabled, long seed, int operationsPerWorker) {
+    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
+    history.putMetadata("seed", Long.toString(seed));
+    history.putMetadata("scenario", scenario.toString());
+    history.putMetadata("readIndex", readIndexType.toString());
+    history.putMetadata("leaderLease", Boolean.toString(leaderLeaseEnabled));
+    history.putMetadata("operationsPerWorker", Integer.toString(operationsPerWorker));
+    history.putMetadata("workers", Integer.toString(WORKER_COUNT));
+    history.putMetadata("retryPolicy", "4 attempts, 100ms sleep, 1s request timeout");
+    history.putMetadata("revision", System.getProperty("ratis.robustness.revision", "unknown"));
+    history.putMetadata("workingTreeDirty", System.getProperty("ratis.robustness.dirty", "unknown"));
+    history.putMetadata("javaVersion", System.getProperty("java.version"));
+    return history;
+  }
+
+  private void runScenario(FaultScenario scenario, Type readIndexType, boolean leaderLeaseEnabled) throws Exception {
+    final LinearizabilityChecker checker = LinearizabilityChecker.fromSystemProperties();
+    final long seed = Long.getLong("ratis.robustness.seed", 1);
+    final int operationsPerWorker = Integer.getInteger("ratis.robustness.operations", 30);
+    assertTrue(operationsPerWorker >= 10 && operationsPerWorker <= 1000,
+        "operations per worker must be between 10 and 1000");
+    final Path report = Paths.get(System.getProperty("ratis.robustness.reports", "target/robustness/histories"))
+        .resolve(scenario + "-" + readIndexType + "-lease" + leaderLeaseEnabled + "-seed" + seed
+            + "-" + UUID.randomUUID());
+    final ClientHistory<Operation, Long> history = createHistory(
+        scenario, readIndexType, leaderLeaseEnabled, seed, operationsPerWorker);
+    final RaftProperties properties = createProperties(readIndexType, leaderLeaseEnabled);
     LOG.info("Robustness seed={}, scenario={}, report={}", seed, scenario, report.toAbsolutePath());
     try (MiniRaftClusterWithGrpc cluster = MiniRaftClusterWithGrpc.FACTORY.newCluster(3, properties)) {
       history.putMetadata("group", cluster.getGroup().toString());
       cluster.start();
-      exercise(cluster, scenario, count, seed, history);
+      new TestRun(cluster, scenario, operationsPerWorker, seed, history).execute();
     } catch (Throwable failure) {
       history.putMetadata("harnessFailure", failure.toString());
       throw failure;
@@ -159,67 +209,125 @@ public class TestRobustnessWithGrpc extends BaseTest {
     assertEquals(LinearizabilityChecker.Verdict.VALID, checker.check(report), "See robustness report " + report);
   }
 
-  private void exercise(MiniRaftClusterWithGrpc cluster, Scenario scenario, int count, long seed, ClientHistory<Operation, Long> history)
-      throws Exception {
-    final RaftPeerId leader = RaftTestUtil.waitForLeader(cluster).getId();
-    final RaftPeerId follower = cluster.getFollowers().get(0).getId();
-    final List<RaftPeerId> peers = cluster.getGroup().getPeers().stream().map(RaftPeer::getId).collect(Collectors.toList());
-    try (RaftClient warmup = client(cluster)) {
-      final int writes = scenario == Scenario.SNAPSHOT_INSTALLATION? 20 : 1;
-      for (int i = 0; i < writes; i++) {
-        send(history, 0, warmup, true, null).get(10, TimeUnit.SECONDS);
-      }
-      send(history, 0, warmup, false, follower).get(10, TimeUnit.SECONDS);
+  /** State belonging to one invocation, shared by the workload and fault-handling steps. */
+  private final class TestRun {
+    private final MiniRaftClusterWithGrpc cluster;
+    private final FaultScenario scenario;
+    private final int operationsPerWorker;
+    private final long seed;
+    private final ClientHistory<Operation, Long> history;
+    private final RaftPeerId leader;
+    private final RaftPeerId follower;
+    private final List<RaftPeerId> peers;
+    private final ExecutorService executor;
+    private final CountDownLatch start = new CountDownLatch(1);
+    private final CountDownLatch failedWrite = new CountDownLatch(1);
+    private final List<Future<?>> tasks = new ArrayList<>();
+    private final List<RaftClient> clients = new ArrayList<>();
+    private final List<RaftPeerId> blocked = new ArrayList<>();
+    private RaftPeerId stopped;
+    private RaftPeerId isolated;
+    private long stoppedIndex = -1;
+    private long requiredSnapshotIndex = -1;
+
+    private TestRun(MiniRaftClusterWithGrpc cluster, FaultScenario scenario, int operationsPerWorker, long seed,
+        ClientHistory<Operation, Long> history) throws Exception {
+      this.cluster = cluster;
+      this.scenario = scenario;
+      this.operationsPerWorker = operationsPerWorker;
+      this.seed = seed;
+      this.history = history;
+      leader = RaftTestUtil.waitForLeader(cluster).getId();
+      follower = cluster.getFollowers().get(0).getId();
+      peers = cluster.getGroup().getPeers().stream().map(RaftPeer::getId).collect(Collectors.toList());
+      // The extra thread runs membership changes while all workload workers may still be active.
+      executor = Executors.newFixedThreadPool(WORKER_COUNT + 1);
     }
-    final int writesBeforeFault = history.countSuccessful("increment");
-    final ExecutorService workers = Executors.newFixedThreadPool(4);
-    final CountDownLatch start = new CountDownLatch(1);
-    final CountDownLatch failedWrite = new CountDownLatch(1);
-    final List<Future<?>> tasks = new ArrayList<>();
-    final List<RaftClient> clients = new ArrayList<>();
-    final List<RaftPeerId> blocked = new ArrayList<>();
-    RaftPeerId stopped = null;
-    RaftPeerId isolated = null;
-    long stoppedIndex = -1;
-    long requiredSnapshotIndex = -1;
-    try {
-      for (int i = 0; i < 3; i++) {
+
+    private void execute() throws Exception {
+      try {
+        warmUp();
+        final int writesBeforeFault = history.countSuccessful("increment");
+        startWorkers();
+        injectFault();
+        start.countDown();
+        restoreQuorum();
+        awaitNewLeader();
+        JavaUtils.attempt(() -> {
+          assertTrue(history.countSuccessful("increment") >= writesBeforeFault + 5);
+        }, 100, HUNDRED_MILLIS, "writes during disruption", LOG);
+        if (scenario != FaultScenario.NONE) {
+          readPeers(isolated != null? isolated : stopped);
+        }
+        recoverFault();
+        if (scenario == FaultScenario.MEMBERSHIP_CHANGE) {
+          changeConfiguration();
+        }
+        for (Future<?> task : tasks) {
+          task.get(40, TimeUnit.SECONDS);
+        }
+        verifyRecovery();
+      } finally {
+        stopWorkers();
+      }
+    }
+
+    private void warmUp() throws Exception {
+      try (RaftClient warmup = client(cluster)) {
+        final int writes = scenario == FaultScenario.SNAPSHOT_INSTALLATION? 20 : 1;
+        for (int i = 0; i < writes; i++) {
+          send(history, 0, warmup, Operation.INCREMENT, null).get(10, TimeUnit.SECONDS);
+        }
+        send(history, 0, warmup, Operation.QUERY, follower).get(10, TimeUnit.SECONDS);
+      }
+    }
+
+    private void startWorkers() {
+      for (int i = 0; i < WORKER_COUNT; i++) {
         final int worker = i;
-        final RaftClient client = client(cluster);
-        clients.add(client);
-        tasks.add(workers.submit(() -> {
-          RaftClient current = client;
-          final Random random = new Random(seed + worker);
-          try {
-            start.await();
-            for (int n = 0; n < count; n++) {
-              final boolean write = n % 3 == 0 || random.nextBoolean();
-              final RaftPeerId peer = write? null : peers.get(random.nextInt(peers.size()));
-              final CompletableFuture<Long> request = send(history, worker + 1, current, write, peer);
-              if (write) {
-                request.whenComplete((value, error) -> {
-                  if (error != null) {
-                    failedWrite.countDown();
-                  }
-                });
-              }
-              try {
-                request.get(10, TimeUnit.SECONDS);
-              } catch (ExecutionException | TimeoutException e) {
-                // Exhausting the retry policy closes an ordered window. Continue with a new client and operation ID.
-                request.cancel(false);
-                LOG.info("Worker {} request failed: {}", worker, e.toString());
-                current.close();
-                current = client(cluster);
-              }
-            }
-          } finally {
-            current.close();
-          }
+        final RaftClient initial = client(cluster);
+        clients.add(initial);
+        tasks.add(executor.submit(() -> {
+          runWorker(worker, initial);
           return null;
         }));
       }
-      if (scenario == Scenario.QUORUM_LOSS) {
+    }
+
+    private void runWorker(int worker, RaftClient initial) throws Exception {
+      RaftClient current = initial;
+      final Random random = new Random(seed + worker);
+      try {
+        start.await();
+        for (int n = 0; n < operationsPerWorker; n++) {
+          final Operation operation = n % 3 == 0 || random.nextBoolean()? Operation.INCREMENT : Operation.QUERY;
+          final RaftPeerId peer = operation == Operation.INCREMENT? null : peers.get(random.nextInt(peers.size()));
+          final CompletableFuture<Long> request = send(history, worker + 1, current, operation, peer);
+          if (operation == Operation.INCREMENT) {
+            request.whenComplete((value, error) -> {
+              if (error != null) {
+                failedWrite.countDown();
+              }
+            });
+          }
+          try {
+            request.get(10, TimeUnit.SECONDS);
+          } catch (ExecutionException | TimeoutException e) {
+            // Exhausting the retry policy closes an ordered window. Continue with a new client and operation ID.
+            request.cancel(false);
+            LOG.info("Worker {} request failed: {}", worker, e.toString());
+            current.close();
+            current = client(cluster);
+          }
+        }
+      } finally {
+        current.close();
+      }
+    }
+
+    private void injectFault() throws Exception {
+      switch (scenario) {
+      case QUORUM_LOSS:
         for (RaftPeerId peer : peers) {
           if (!peer.equals(leader)) {
             blocked.add(peer);
@@ -228,32 +336,50 @@ public class TestRobustnessWithGrpc extends BaseTest {
           }
         }
         history.fault("lose-quorum", blocked.toString());
-      } else if (scenario == Scenario.LEADER_ISOLATION || scenario == Scenario.FOLLOWER_ISOLATION) {
-        isolated = scenario == Scenario.LEADER_ISOLATION? leader : follower;
+        break;
+      case LEADER_ISOLATION:
+      case FOLLOWER_ISOLATION:
+        isolated = scenario == FaultScenario.LEADER_ISOLATION? leader : follower;
         history.fault("isolate", isolated.toString());
         BlockRequestHandlingInjection.getInstance().blockRequestor(isolated.toString());
         BlockRequestHandlingInjection.getInstance().blockReplier(isolated.toString());
-      } else if (scenario == Scenario.LEADER_RESTART || scenario == Scenario.SNAPSHOT_RESTART
-          || scenario == Scenario.SNAPSHOT_INSTALLATION) {
-        stopped = scenario == Scenario.SNAPSHOT_INSTALLATION? follower : leader;
-        if (scenario == Scenario.SNAPSHOT_RESTART) {
+        break;
+      case LEADER_RESTART:
+      case SNAPSHOT_RESTART:
+      case SNAPSHOT_INSTALLATION:
+        stopped = scenario == FaultScenario.SNAPSHOT_INSTALLATION? follower : leader;
+        if (scenario == FaultScenario.SNAPSHOT_RESTART) {
           requiredSnapshotIndex = snapshot(cluster, history, leader);
         }
         history.fault("stop", stopped.toString());
         stoppedIndex = cluster.getDivision(stopped).getRaftLog().getLastCommittedIndex();
         cluster.killServer(stopped);
+        break;
+      case MEMBERSHIP_CHANGE:
+        // Membership changes start later, after the workers have demonstrated write progress.
+        break;
+      case NONE:
+        break;
+      default:
+        throw new IllegalArgumentException("Unsupported fault scenario: " + scenario);
       }
-      start.countDown();
-      if (scenario == Scenario.QUORUM_LOSS) {
-        assertTrue(failedWrite.await(15, TimeUnit.SECONDS), "No failed/uncertain write was observed without quorum");
-        for (RaftPeerId peer : blocked) {
-          BlockRequestHandlingInjection.getInstance().unblockRequestor(peer.toString());
-          BlockRequestHandlingInjection.getInstance().unblockReplier(peer.toString());
-        }
-        history.fault("restore-quorum", blocked.toString());
+    }
+
+    private void restoreQuorum() throws Exception {
+      if (scenario != FaultScenario.QUORUM_LOSS) {
+        return;
       }
-      if (scenario == Scenario.LEADER_ISOLATION || scenario == Scenario.LEADER_RESTART
-          || scenario == Scenario.SNAPSHOT_RESTART) {
+      assertTrue(failedWrite.await(15, TimeUnit.SECONDS), "No failed/uncertain write was observed without quorum");
+      for (RaftPeerId peer : blocked) {
+        BlockRequestHandlingInjection.getInstance().unblockRequestor(peer.toString());
+        BlockRequestHandlingInjection.getInstance().unblockReplier(peer.toString());
+      }
+      history.fault("restore-quorum", blocked.toString());
+    }
+
+    private void awaitNewLeader() throws Exception {
+      if (scenario == FaultScenario.LEADER_ISOLATION || scenario == FaultScenario.LEADER_RESTART
+          || scenario == FaultScenario.SNAPSHOT_RESTART) {
         JavaUtils.attempt(() -> {
           final RaftServer.Division next = cluster.getLeader();
           assertNotNull(next);
@@ -261,120 +387,125 @@ public class TestRobustnessWithGrpc extends BaseTest {
         }, 100, HUNDRED_MILLIS, "new ready leader", LOG);
         history.fault("leader-elected", cluster.getLeader().getId().toString());
       }
-      JavaUtils.attempt(() -> {
-        assertTrue(history.countSuccessful("increment") >= writesBeforeFault + 5);
-      }, 100, HUNDRED_MILLIS, "writes during disruption", LOG);
-      if (scenario != Scenario.NONE) {
-        readPeers(cluster, history, isolated != null? isolated : stopped);
-      }
+    }
+
+    private void recoverFault() throws Exception {
       if (isolated != null) {
         BlockRequestHandlingInjection.getInstance().unblockRequestor(isolated.toString());
         BlockRequestHandlingInjection.getInstance().unblockReplier(isolated.toString());
         history.fault("heal", isolated.toString());
         isolated = null;
       }
-      if (scenario == Scenario.SNAPSHOT_INSTALLATION) {
-        final RaftServer.Division current = RaftTestUtil.waitForLeader(cluster);
-        try (RaftClient writer = client(cluster)) {
-          for (int i = 0; i < 20; i++) {
-            send(history, 5, writer, true, null).get(10, TimeUnit.SECONDS);
-          }
-        }
-        final long snapshotIndex = snapshot(cluster, history, current.getId());
-        requiredSnapshotIndex = snapshotIndex;
-        current.getRaftLog().purge(snapshotIndex).get(10, TimeUnit.SECONDS);
-        final long previousIndex = stoppedIndex;
-        JavaUtils.attempt(() -> {
-          assertTrue(current.getRaftLog().getStartIndex() > previousIndex + 1);
-        }, 100, HUNDRED_MILLIS, "snapshot log purge", LOG);
+      if (scenario == FaultScenario.SNAPSHOT_INSTALLATION) {
+        prepareSnapshotInstallation();
       }
       if (stopped != null) {
-        history.fault("restart", stopped + ", format=false");
-        cluster.restartServer(stopped, false);
-        final RaftPeerId restarted = stopped;
-        JavaUtils.attempt(() -> {
-          assertNotNull(cluster.getDivision(restarted).getInfo().getLeaderId());
-        }, 100, HUNDRED_MILLIS, "restarted server knows leader", LOG);
-        if (scenario == Scenario.SNAPSHOT_RESTART || scenario == Scenario.SNAPSHOT_INSTALLATION) {
-          final long expectedSnapshotIndex = requiredSnapshotIndex;
-          JavaUtils.attempt(() -> {
-            assertNotNull(cluster.getDivision(restarted).getStateMachine().getLatestSnapshot());
-            assertTrue(cluster.getDivision(restarted).getStateMachine().getLatestSnapshot().getIndex() >= expectedSnapshotIndex);
-          }, 100, HUNDRED_MILLIS, "snapshot recovered/installed", LOG);
+        restartStoppedServer();
+      }
+    }
+
+    private void prepareSnapshotInstallation() throws Exception {
+      final RaftServer.Division current = RaftTestUtil.waitForLeader(cluster);
+      try (RaftClient writer = client(cluster)) {
+        for (int i = 0; i < 20; i++) {
+          send(history, 5, writer, Operation.INCREMENT, null).get(10, TimeUnit.SECONDS);
         }
-        stopped = null;
       }
-      if (scenario == Scenario.MEMBERSHIP_CHANGE) {
-        changeConfiguration(cluster, history, workers);
+      final long snapshotIndex = snapshot(cluster, history, current.getId());
+      requiredSnapshotIndex = snapshotIndex;
+      current.getRaftLog().purge(snapshotIndex).get(10, TimeUnit.SECONDS);
+      final long previousIndex = stoppedIndex;
+      JavaUtils.attempt(() -> {
+        assertTrue(current.getRaftLog().getStartIndex() > previousIndex + 1);
+      }, 100, HUNDRED_MILLIS, "snapshot log purge", LOG);
+    }
+
+    private void restartStoppedServer() throws Exception {
+      history.fault("restart", stopped + ", format=false");
+      cluster.restartServer(stopped, false);
+      final RaftPeerId restarted = stopped;
+      JavaUtils.attempt(() -> {
+        assertNotNull(cluster.getDivision(restarted).getInfo().getLeaderId());
+      }, 100, HUNDRED_MILLIS, "restarted server knows leader", LOG);
+      if (scenario == FaultScenario.SNAPSHOT_RESTART || scenario == FaultScenario.SNAPSHOT_INSTALLATION) {
+        final long expectedSnapshotIndex = requiredSnapshotIndex;
+        JavaUtils.attempt(() -> {
+          assertNotNull(cluster.getDivision(restarted).getStateMachine().getLatestSnapshot());
+          assertTrue(cluster.getDivision(restarted).getStateMachine().getLatestSnapshot().getIndex()
+              >= expectedSnapshotIndex);
+        }, 100, HUNDRED_MILLIS, "snapshot recovered/installed", LOG);
       }
-      for (Future<?> task : tasks) {
-        task.get(40, TimeUnit.SECONDS);
-      }
+      stopped = null;
+    }
+
+    private void verifyRecovery() throws Exception {
       JavaUtils.attempt(() -> {
         try (RaftClient recovered = client(cluster)) {
-          send(history, 8, recovered, true, null).get(5, TimeUnit.SECONDS);
+          send(history, 8, recovered, Operation.INCREMENT, null).get(5, TimeUnit.SECONDS);
         }
       }, 20, HUNDRED_MILLIS, "write after recovery", LOG);
-      readPeers(cluster, history, null);
-    } finally {
+      readPeers(null);
+    }
+
+    private void stopWorkers() throws Exception {
       start.countDown();
       BlockRequestHandlingInjection.getInstance().unblockAll();
-      workers.shutdownNow();
+      executor.shutdownNow();
       for (RaftClient client : clients) {
         client.close();
       }
-      assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS), "Workload threads did not stop");
+      assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS), "Workload threads did not stop");
     }
-  }
 
-  private void readPeers(MiniRaftCluster cluster, ClientHistory<Operation, Long> history, RaftPeerId excluded) throws Exception {
-    for (RaftPeer peer : cluster.getGroup().getPeers()) {
-      if (peer.getId().equals(excluded)) {
-        continue;
-      }
-      JavaUtils.attempt(() -> {
-        try (RaftClient reader = client(cluster)) {
-          send(history, 4, reader, false, peer.getId()).get(5, TimeUnit.SECONDS);
+    private void readPeers(RaftPeerId excluded) throws Exception {
+      for (RaftPeer peer : cluster.getGroup().getPeers()) {
+        if (peer.getId().equals(excluded)) {
+          continue;
         }
-      }, 20, HUNDRED_MILLIS, "read from " + peer.getId(), LOG);
+        JavaUtils.attempt(() -> {
+          try (RaftClient reader = client(cluster)) {
+            send(history, 4, reader, Operation.QUERY, peer.getId()).get(5, TimeUnit.SECONDS);
+          }
+        }, 20, HUNDRED_MILLIS, "read from " + peer.getId(), LOG);
+      }
     }
-  }
 
-  private static void changeConfiguration(MiniRaftCluster cluster, ClientHistory<Operation, Long> history, ExecutorService workers)
-      throws Exception {
-    try (RaftClient writer = client(cluster)) {
-      final PeerChanges changes = cluster.addNewPeers(2, true);
-      for (RaftPeer peer : changes.getAddedPeers()) {
-        BlockRequestHandlingInjection.getInstance().blockReplier(peer.getId().toString());
-      }
-      final CountDownLatch started = new CountDownLatch(1);
-      final Future<?> configuration = workers.submit(() -> {
-        history.fault("set-configuration", changes.getPeersInNewConf().toString());
-        started.countDown();
-        cluster.setConfiguration(changes.getPeersInNewConf());
-        return null;
-      });
-      try {
-        assertTrue(started.await(5, TimeUnit.SECONDS));
-        for (int i = 0; i < 5; i++) {
-          send(history, 6, writer, true, null).get(10, TimeUnit.SECONDS);
-        }
-        send(history, 6, writer, false, null).get(10, TimeUnit.SECONDS);
-        assertFalse(configuration.isDone(), "New peer catch-up must still be blocked while traffic progresses");
-      } finally {
+    private void changeConfiguration() throws Exception {
+      try (RaftClient writer = client(cluster)) {
+        final PeerChanges changes = cluster.addNewPeers(2, true);
         for (RaftPeer peer : changes.getAddedPeers()) {
-          BlockRequestHandlingInjection.getInstance().unblockReplier(peer.getId().toString());
+          BlockRequestHandlingInjection.getInstance().blockReplier(peer.getId().toString());
         }
-      }
-      configuration.get(10, TimeUnit.SECONDS);
-      history.fault("configuration-committed", cluster.getGroup().toString());
-      for (int i = 0; i < 5; i++) {
-        send(history, 6, writer, true, null).get(10, TimeUnit.SECONDS);
+        final CountDownLatch started = new CountDownLatch(1);
+        final Future<?> configuration = executor.submit(() -> {
+          history.fault("set-configuration", changes.getPeersInNewConf().toString());
+          started.countDown();
+          cluster.setConfiguration(changes.getPeersInNewConf());
+          return null;
+        });
+        try {
+          assertTrue(started.await(5, TimeUnit.SECONDS));
+          for (int i = 0; i < 5; i++) {
+            send(history, 6, writer, Operation.INCREMENT, null).get(10, TimeUnit.SECONDS);
+          }
+          send(history, 6, writer, Operation.QUERY, null).get(10, TimeUnit.SECONDS);
+          assertFalse(configuration.isDone(), "New peer catch-up must still be blocked while traffic progresses");
+        } finally {
+          for (RaftPeer peer : changes.getAddedPeers()) {
+            BlockRequestHandlingInjection.getInstance().unblockReplier(peer.getId().toString());
+          }
+        }
+        configuration.get(10, TimeUnit.SECONDS);
+        history.fault("configuration-committed", cluster.getGroup().toString());
+        for (int i = 0; i < 5; i++) {
+          send(history, 6, writer, Operation.INCREMENT, null).get(10, TimeUnit.SECONDS);
+        }
       }
     }
   }
 
-  private static long snapshot(MiniRaftCluster cluster, ClientHistory<Operation, Long> history, RaftPeerId peer) throws Exception {
+  private static long snapshot(MiniRaftCluster cluster, ClientHistory<Operation, Long> history, RaftPeerId peer)
+      throws Exception {
     history.fault("snapshot", peer.toString());
     try (RaftClient client = client(cluster)) {
       final RaftClientReply reply = client.getSnapshotManagementApi(peer).create(true, 10000);
