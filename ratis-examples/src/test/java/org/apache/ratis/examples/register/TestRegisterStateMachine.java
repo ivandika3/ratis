@@ -146,6 +146,38 @@ public class TestRegisterStateMachine extends BaseTest {
     assertEquals(0, other.getVersion());
   }
 
+  @ParameterizedTest(name = "existing={0}")
+  @ValueSource(booleans = {false, true})
+  public void testQuerySucceedsAfterRejectedCas(boolean existing) {
+    final RegisterStateMachine state = new RegisterStateMachine();
+    final String value = existing? "A" : "";
+    final long version = existing? 1 : 0;
+    if (existing) {
+      apply(state, RegisterStateMachine.Request.put("x", value));
+    }
+
+    final RegisterStateMachine.Reply rejected = apply(state,
+        RegisterStateMachine.Request.cas("x", "rejected", version + 1));
+    assertFalse(rejected.isSuccess());
+    assertEquals(value, rejected.getValue());
+    assertEquals(version, rejected.getVersion());
+
+    final RegisterStateMachine.Reply read = RegisterStateMachine.Reply.parse(
+        state.query(RegisterStateMachine.Request.get("x").toMessage()).join());
+    assertTrue(read.isSuccess());
+    assertEquals(value, read.getValue());
+    assertEquals(version, read.getVersion());
+
+    final RegisterStateMachine.Reply accepted = apply(state,
+        RegisterStateMachine.Request.cas("x", "accepted", version));
+    assertTrue(accepted.isSuccess());
+    assertEquals("accepted", accepted.getValue());
+    assertEquals(version + 1, accepted.getVersion());
+    assertFalse(rejected.isSuccess());
+    assertEquals(value, rejected.getValue());
+    assertEquals(version, rejected.getVersion());
+  }
+
   @Test
   public void testMalformedSuccessfulPayloadIsRejected() {
     for (String payload : new String[]{"{}", "{\"value\":\"A\",\"version\":1}",

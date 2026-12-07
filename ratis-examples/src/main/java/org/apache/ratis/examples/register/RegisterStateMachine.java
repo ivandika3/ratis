@@ -191,8 +191,21 @@ public class RegisterStateMachine extends BaseStateMachine {
     }
   }
 
+  /** Immutable state stored for each register key. */
+  private static final class RegisterState {
+    private static final RegisterState INITIAL_STATE = new RegisterState("", 0);
+
+    private final String value;
+    private final long version;
+
+    private RegisterState(String value, long version) {
+      this.value = value;
+      this.version = version;
+    }
+  }
+
   private final SimpleStateMachineStorage storage = new SimpleStateMachineStorage();
-  private final Map<String, Reply> registers = new TreeMap<>();
+  private final Map<String, RegisterState> registers = new TreeMap<>();
 
   @Override
   public void initialize(RaftServer server, RaftGroupId groupId, RaftStorage raftStorage) throws IOException {
@@ -221,7 +234,7 @@ public class RegisterStateMachine extends BaseStateMachine {
           final String key = readString(in, size);
           final String value = readString(in, size);
           final long version = in.readLong();
-          if (key.isEmpty() || version <= 0 || registers.put(key, new Reply(value, version, true)) != null) {
+          if (key.isEmpty() || version <= 0 || registers.put(key, new RegisterState(value, version)) != null) {
             throw new IOException("Invalid register snapshot entry");
           }
         }
@@ -259,14 +272,14 @@ public class RegisterStateMachine extends BaseStateMachine {
     if ("get".equals(request.function)) {
       throw new IllegalArgumentException("Get must use query");
     }
-    final Reply current = registers.getOrDefault(request.key, new Reply("", 0, true));
+    final RegisterState current = registers.getOrDefault(request.key, RegisterState.INITIAL_STATE);
     final boolean success = request.version == null || request.version == current.version;
-    final Reply reply = success? new Reply(request.value, Math.addExact(current.version, 1), true)
-        : new Reply(current.value, current.version, false);
+    final RegisterState result = success? new RegisterState(request.value, Math.addExact(current.version, 1)) : current;
     updateLastAppliedTermIndex(TermIndex.valueOf(transaction.getLogEntry()));
     if (success) {
-      registers.put(request.key, reply);
+      registers.put(request.key, result);
     }
+    final Reply reply = new Reply(result.value, result.version, success);
     return CompletableFuture.completedFuture(reply.toMessage());
   }
 
@@ -277,8 +290,8 @@ public class RegisterStateMachine extends BaseStateMachine {
       if (!"get".equals(request.function)) {
         throw new IllegalArgumentException("Only Get can use query");
       }
-      return CompletableFuture.completedFuture(
-          registers.getOrDefault(request.key, new Reply("", 0, true)).toMessage());
+      final RegisterState current = registers.getOrDefault(request.key, RegisterState.INITIAL_STATE);
+      return CompletableFuture.completedFuture(new Reply(current.value, current.version, true).toMessage());
     } catch (RuntimeException e) {
       return JavaUtils.completeExceptionally(e);
     }
@@ -286,17 +299,17 @@ public class RegisterStateMachine extends BaseStateMachine {
 
   @Override
   public long takeSnapshot() throws IOException {
-    final Map<String, Reply> copy;
+    final Map<String, RegisterState> copy;
     final TermIndex applied;
     synchronized (this) {
-      // Reply is immutable, so copying the map preserves the state at this index.
+      // RegisterState is immutable, so copying the map preserves the state at this index.
       copy = new TreeMap<>(registers);
       applied = getLastAppliedTermIndex();
     }
     final File file = storage.getSnapshotFile(applied.getTerm(), applied.getIndex());
     try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new AtomicFileOutputStream(file)))) {
       out.writeInt(copy.size());
-      for (Map.Entry<String, Reply> entry : copy.entrySet()) {
+      for (Map.Entry<String, RegisterState> entry : copy.entrySet()) {
         writeString(out, entry.getKey());
         writeString(out, entry.getValue().value);
         out.writeLong(entry.getValue().version);
