@@ -15,9 +15,10 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.ratis.robustness;
+package org.apache.ratis.robustness.counter;
 
 import org.apache.ratis.protocol.Message;
+import org.apache.ratis.robustness.HistoryAdapter;
 import org.apache.ratis.thirdparty.com.google.gson.JsonElement;
 import org.apache.ratis.thirdparty.com.google.gson.JsonNull;
 import org.apache.ratis.thirdparty.com.google.gson.JsonPrimitive;

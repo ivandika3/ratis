@@ -26,6 +26,8 @@ The robustness suite records concurrent public `RaftClient` calls and checks the
 - `src/test/go`: independently runnable Porcupine checker, sequential models and replay tests.
 - `src/test/python`: required-execution result guard and its tests.
 
+Shared Java helpers and their tests live in `org.apache.ratis.robustness`. Application adapters and workloads live in its `counter` and `register` packages. The counter package also contains the process-cluster helpers, which currently run the counter application.
+
 The counter and versioned register applications, including their focused semantics and recovery tests, live in `ratis-examples`. This module depends on those examples and existing common/server/gRPC test jars. No other module depends on the robustness harness.
 
 ## Run
@@ -174,7 +176,7 @@ Choose a unique model name. The Java adapter's `getModel()` and the Go `modelReg
 
 Implement [`HistoryAdapter<I, O>`](src/test/java/org/apache/ratis/robustness/HistoryAdapter.java), where `I` is the workload request type and `O` is its decoded reply type. `getInitialState()` supplies the starting state, `getFunction()` names the operation, `encodeInput()` and `encodeOutput()` produce history JSON, and `decodeReply()` validates and decodes the application reply. Use typed requests or enums for operations. Adapter methods must be thread-safe and must throw on malformed replies; use `JsonNull.INSTANCE` for an explicit JSON null.
 
-Follow [`CounterHistoryAdapter`](src/test/java/org/apache/ratis/robustness/CounterHistoryAdapter.java) for simple operations or [`RegisterHistoryAdapter`](src/test/java/org/apache/ratis/robustness/RegisterHistoryAdapter.java) for structured requests and replies. An application rejection, such as a rejected CAS, is still an `ok` history outcome when the RPC succeeds; preserve the rejection in `output` for the model to check.
+Follow [`CounterHistoryAdapter`](src/test/java/org/apache/ratis/robustness/counter/CounterHistoryAdapter.java) for simple operations or [`RegisterHistoryAdapter`](src/test/java/org/apache/ratis/robustness/register/RegisterHistoryAdapter.java) for structured requests and replies. An application rejection, such as a rejected CAS, is still an `ok` history outcome when the RPC succeeds; preserve the rejection in `output` for the model to check.
 
 ### 3. Add and register the Go model
 
@@ -194,7 +196,7 @@ Add Java tests for request encoding, reply decoding and malformed replies, follo
 
 ### 5. Add a concurrent Java workload
 
-Create a test under `src/test/java`, following [`TestCounterWithGrpc`](src/test/java/org/apache/ratis/grpc/TestCounterWithGrpc.java) or [`TestRegisterWithGrpc`](src/test/java/org/apache/ratis/robustness/TestRegisterWithGrpc.java). Start a cluster with the application's state machine and create one `ClientHistory` with the new adapter. Pass each public client call as the supplier to `history.record(...)`, so invocation is recorded before the call starts, and use the returned future to observe completion.
+Create a test under `src/test/java` in the application's package alongside its history adapter, following [`TestCounterWithGrpc`](src/test/java/org/apache/ratis/robustness/counter/TestCounterWithGrpc.java) or [`TestRegisterWithGrpc`](src/test/java/org/apache/ratis/robustness/register/TestRegisterWithGrpc.java). Start a cluster with the application's state machine and create one `ClientHistory` with the new adapter. Pass each public client call as the supplier to `history.record(...)`, so invocation is recorded before the call starts, and use the returned future to observe completion.
 
 Record reads and writes across all workers in that history. Preserve uncertain calls and keep internal RPC retries within one recorded operation. Save the history with `history.write(report)` in a `finally` block, record test failures as `harnessFailure` metadata, and require `LinearizabilityChecker.fromSystemProperties().check(report)` to return `VALID`. Assert that meaningful reads and writes succeeded; a valid history alone does not prove the intended workload ran.
 

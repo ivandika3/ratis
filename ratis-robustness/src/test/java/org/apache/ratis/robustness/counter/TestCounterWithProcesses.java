@@ -15,7 +15,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.ratis.robustness;
+package org.apache.ratis.robustness.counter;
 
 import org.apache.ratis.examples.counter.CounterCommand;
 import org.apache.ratis.examples.counter.server.CounterStateMachine;
@@ -24,7 +24,9 @@ import org.apache.ratis.client.RaftClient;
 import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
-import org.apache.ratis.robustness.CounterHistoryAdapter.Operation;
+import org.apache.ratis.robustness.ClientHistory;
+import org.apache.ratis.robustness.LinearizabilityChecker;
+import org.apache.ratis.robustness.counter.CounterHistoryAdapter.Operation;
 import org.apache.ratis.server.RaftServerConfigKeys.Read.ReadIndex.Type;
 import org.apache.ratis.util.JavaUtils;
 import org.junit.jupiter.api.Timeout;

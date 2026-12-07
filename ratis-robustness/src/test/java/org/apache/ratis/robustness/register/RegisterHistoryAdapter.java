@@ -15,11 +15,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.ratis.robustness;
+package org.apache.ratis.robustness.register;
 
 import org.apache.ratis.examples.register.RegisterCommand;
 import org.apache.ratis.examples.register.RegisterStateMachine;
 import org.apache.ratis.protocol.Message;
+import org.apache.ratis.robustness.HistoryAdapter;
 import org.apache.ratis.thirdparty.com.google.gson.JsonElement;
 import org.apache.ratis.thirdparty.com.google.gson.JsonObject;
 

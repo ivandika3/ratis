@@ -15,7 +15,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.ratis.robustness;
+package org.apache.ratis.robustness.register;
 
 import org.apache.ratis.examples.register.RegisterCommand;
 import org.apache.ratis.examples.register.RegisterStateMachine;
@@ -30,6 +30,9 @@ import org.apache.ratis.grpc.MiniRaftClusterWithGrpc;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.retry.RetryPolicies;
+import org.apache.ratis.robustness.ClientHistory;
+import org.apache.ratis.robustness.GrpcFaultInjection;
+import org.apache.ratis.robustness.LinearizabilityChecker;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.RaftServerConfigKeys.Read.ReadIndex.Type;
 import org.apache.ratis.server.impl.BlockRequestHandlingInjection;
