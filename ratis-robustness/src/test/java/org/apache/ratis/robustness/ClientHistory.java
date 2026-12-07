@@ -18,7 +18,9 @@
 package org.apache.ratis.robustness;
 
 import org.apache.ratis.protocol.RaftClientReply;
+import org.apache.ratis.thirdparty.com.google.gson.JsonArray;
 import org.apache.ratis.thirdparty.com.google.gson.JsonElement;
+import org.apache.ratis.thirdparty.com.google.gson.JsonObject;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -35,6 +37,18 @@ import java.util.function.Supplier;
 
 /** Client observations from one JVM, ordered before issuing calls and exposing their completions. */
 public final class ClientHistory<I, O> {
+  private static final int FORMAT_VERSION = 1;
+
+  private enum Outcome {
+    OK("ok"), UNKNOWN("unknown"), ERROR("error");
+
+    private final String value;
+
+    Outcome(String value) {
+      this.value = value;
+    }
+  }
+
   private static class Operation {
     private final long call;
     private final int client;
@@ -46,7 +60,7 @@ public final class ClientHistory<I, O> {
     private JsonElement output;
     private long returnNanos;
     private long returned;
-    private String outcome = "unknown";
+    private Outcome outcome = Outcome.UNKNOWN;
     private Long callId;
     private String server;
     private String error;
@@ -62,31 +76,37 @@ public final class ClientHistory<I, O> {
       this.input = input;
     }
 
-    void append(StringBuilder json) {
-      json.append("{\"id\":").append(call).append(",\"client\":").append(client)
-          .append(",\"clientId\":").append(quote(clientId)).append(",\"function\":").append(quote(function))
-          .append(",\"peer\":").append(quote(peer)).append(",\"call\":").append(call)
-          .append(",\"return\":").append(returned).append(",\"outcome\":").append(quote(outcome));
-      json.append(",\"callNanos\":").append(callNanos);
+    JsonObject toJson() {
+      final JsonObject json = new JsonObject();
+      json.addProperty("id", call);
+      json.addProperty("client", client);
+      json.addProperty("clientId", clientId);
+      json.addProperty("function", function);
+      json.addProperty("peer", peer);
+      json.addProperty("call", call);
+      json.addProperty("return", returned);
+      json.addProperty("outcome", outcome.value);
+      json.addProperty("callNanos", callNanos);
       if (returned != 0) {
-        json.append(",\"returnNanos\":").append(returnNanos);
+        json.addProperty("returnNanos", returnNanos);
       }
-      json.append(",\"input\":").append(input);
+      json.add("input", input);
       if (output != null) {
-        json.append(",\"output\":").append(output);
+        json.add("output", output);
       }
       if (callId != null) {
-        json.append(",\"callId\":").append(callId).append(",\"server\":").append(quote(server));
+        json.addProperty("callId", callId);
+        json.addProperty("server", server);
       }
       if (error != null) {
-        json.append(",\"error\":").append(quote(error));
+        json.addProperty("error", error);
       }
-      json.append('}');
+      return json;
     }
   }
 
   private final List<Operation> operations = new ArrayList<>();
-  private final List<String> faults = new ArrayList<>();
+  private final List<JsonObject> faults = new ArrayList<>();
   private final Map<String, String> metadata = new TreeMap<>();
   private long index;
   private final String model;
@@ -109,8 +129,12 @@ public final class ClientHistory<I, O> {
   }
 
   public synchronized void fault(String action, String detail) {
-    faults.add("{\"index\":" + ++index + ",\"action\":" + quote(action) + ",\"detail\":" + quote(detail)
-        + ",\"elapsedNanos\":" + (System.nanoTime() - origin) + "}");
+    final JsonObject fault = new JsonObject();
+    fault.addProperty("index", ++index);
+    fault.addProperty("action", Objects.requireNonNull(action, "action"));
+    fault.addProperty("detail", Objects.requireNonNull(detail, "detail"));
+    fault.addProperty("elapsedNanos", System.nanoTime() - origin);
+    faults.add(fault);
   }
 
   public CompletableFuture<O> record(int worker, String clientId, I request, String peer,
@@ -136,7 +160,8 @@ public final class ClientHistory<I, O> {
           if (operation.returned != 0) {
             return false;
           }
-          ClientHistory.this.complete(operation, null, "unknown", null, new CancellationException("Caller cancelled"));
+          ClientHistory.this.complete(operation, null, Outcome.UNKNOWN, null,
+              new CancellationException("Caller cancelled"));
         }
         return super.cancel(mayInterruptIfRunning);
       }
@@ -145,7 +170,7 @@ public final class ClientHistory<I, O> {
     try {
       future = Objects.requireNonNull(invocation.get(), "request future");
     } catch (RuntimeException e) {
-      complete(operation, null, "unknown", null, e);
+      complete(operation, null, Outcome.UNKNOWN, null, e);
       observed.completeExceptionally(e);
       return observed;
     }
@@ -153,15 +178,15 @@ public final class ClientHistory<I, O> {
       O value = null;
       JsonElement output = null;
       Throwable error = failure;
-      String outcome = "unknown";
+      Outcome outcome = Outcome.UNKNOWN;
       if (error == null && reply != null && reply.isSuccess()) {
         try {
           value = adapter.decodeReply(reply.getMessage());
           output = Objects.requireNonNull(adapter.encodeOutput(value), "output").deepCopy();
-          outcome = "ok";
+          outcome = Outcome.OK;
         } catch (RuntimeException e) {
           // A malformed successful reply is a harness/model error, never an uncertain write.
-          outcome = "error";
+          outcome = Outcome.ERROR;
           error = e;
         }
       } else if (error == null) {
@@ -183,7 +208,7 @@ public final class ClientHistory<I, O> {
     return observed;
   }
 
-  private synchronized void complete(Operation operation, RaftClientReply reply, String outcome, JsonElement output,
+  private synchronized void complete(Operation operation, RaftClientReply reply, Outcome outcome, JsonElement output,
       Throwable error) {
     operation.returned = ++index;
     operation.outcome = outcome;
@@ -197,55 +222,32 @@ public final class ClientHistory<I, O> {
   }
 
   public synchronized int countSuccessful(String function) {
-    return (int)operations.stream().filter(op -> "ok".equals(op.outcome) && function.equals(op.function)).count();
+    return (int)operations.stream().filter(op -> op.outcome == Outcome.OK && function.equals(op.function)).count();
   }
 
   /** Save a consistent prefix, retaining outstanding invocations as unknown with return index zero. */
   public Path write(Path directory) throws IOException {
     final String json;
     synchronized (this) {
-      final StringBuilder b = new StringBuilder("{\"version\":1,\"model\":").append(quote(model))
-          .append(",\"initial\":").append(initial).append(",\"metadata\":{");
-      boolean comma = false;
-      for (Map.Entry<String, String> entry : metadata.entrySet()) {
-        if (comma) {
-          b.append(',');
-        }
-        b.append(quote(entry.getKey())).append(':').append(quote(entry.getValue()));
-        comma = true;
+      final JsonObject history = new JsonObject();
+      history.addProperty("version", FORMAT_VERSION);
+      history.addProperty("model", model);
+      history.add("initial", initial);
+      final JsonObject jsonMetadata = new JsonObject();
+      metadata.forEach(jsonMetadata::addProperty);
+      history.add("metadata", jsonMetadata);
+      final JsonArray jsonOperations = new JsonArray();
+      for (Operation operation : operations) {
+        jsonOperations.add(operation.toJson());
       }
-      b.append("},\"operations\":[");
-      for (int i = 0; i < operations.size(); i++) {
-        if (i > 0) {
-          b.append(',');
-        }
-        operations.get(i).append(b);
-      }
-      b.append("],\"faults\":[").append(String.join(",", faults)).append("]}\n");
-      json = b.toString();
+      history.add("operations", jsonOperations);
+      final JsonArray jsonFaults = new JsonArray();
+      faults.forEach(jsonFaults::add);
+      history.add("faults", jsonFaults);
+      json = history + "\n";
     }
     Files.createDirectories(directory);
     return Files.write(directory.resolve("history.json"), json.getBytes(StandardCharsets.UTF_8));
   }
 
-  private static String quote(String value) {
-    final StringBuilder b = new StringBuilder("\"");
-    for (int i = 0; i < value.length(); i++) {
-      final char c = value.charAt(i);
-      switch (c) {
-        case '"': b.append("\\\""); break;
-        case '\\': b.append("\\\\"); break;
-        case '\n': b.append("\\n"); break;
-        case '\r': b.append("\\r"); break;
-        case '\t': b.append("\\t"); break;
-        default:
-          if (c < 0x20) {
-            b.append(String.format("\\u%04x", (int)c));
-          } else {
-            b.append(c);
-          }
-      }
-    }
-    return b.append('"').toString();
-  }
 }
