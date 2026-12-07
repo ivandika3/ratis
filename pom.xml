@@ -1044,8 +1044,8 @@
           org.apache.ratis.robustness.TestRegisterWithGrpc#testRegisters+testCampaign,
           org.apache.ratis.robustness.TestGrpcFaultInjection,
           org.apache.ratis.robustness.TestLinearizabilityChecker,
-          org.apache.ratis.grpc.TestRobustnessWithGrpc,
-          org.apache.ratis.robustness.TestRobustnessWithProcesses
+          org.apache.ratis.grpc.TestCounterWithGrpc,
+          org.apache.ratis.robustness.TestCounterWithProcesses
         </test>
       </properties>
       <build>

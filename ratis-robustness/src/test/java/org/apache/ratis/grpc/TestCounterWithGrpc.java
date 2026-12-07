@@ -70,7 +70,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Whole-history validation under concurrent traffic and controlled cluster disruptions. */
 @EnabledIfSystemProperty(named = "ratis.robustness.enabled", matches = "true")
-public class TestRobustnessWithGrpc extends BaseTest {
+public class TestCounterWithGrpc extends BaseTest {
   private static final int WORKER_COUNT = 3;
 
   /** The disruption to exercise */

@@ -119,7 +119,7 @@ Version 1 histories contain `version: 1`, a registered `model` name, model-defin
 
 A fault has a unique positive `index`, nonempty `action`, `detail`, and optional diagnostic `elapsedNanos`. Observation indices order events across all clients and faults; they need not be contiguous. The file is limited to 16 MiB and 10,000 operations. Unknown fields, impossible intervals and duplicate IDs/indices are rejected.
 
-The Go reader validates the common envelope, identities, outcomes and observation order. The explicit registry in `model.go` selects a model adapter, which strictly decodes its own initial state and operation payloads and provides the Porcupine model. Adding a model requires a Java adapter, a Go adapter/model and registry entry, and a workload; it does not require adding model-specific branches to the recorder or normalizer. `result.json` uses version 1 and reports the same model name as the input history.
+The Go reader validates the common envelope, identities, outcomes and observation order. The explicit registry in `model.go` selects a model adapter, which strictly decodes its own initial state and operation payloads and provides the Porcupine model. See [Adding a state machine and model](#adding-a-state-machine-and-model) for the contributor steps. `result.json` uses version 1 and reports the same model name as the input history.
 
 The recorder snapshots adapter-supplied JSON so subsequent mutation cannot rewrite observations. Adapter methods must be thread-safe. Payload encoding/decoding failures are harness errors. The recorder logs invocation before calling the public API, and completion before exposing the returned future's result to the workload. Internal RPC retries remain one operation. If an application opens a new client or issues another public call after failure, that is a new operation with its own identity. Cancellation is recorded as unknown and cannot be overwritten by a late reply. Malformed successful payloads are harness errors.
 
@@ -160,4 +160,63 @@ python3 -m unittest discover -s ratis-robustness/src/test/python -p 'test_*.py'
 
 The adapter corpus includes ABA rejection/acceptance, incorrect register versions and CAS rejection payloads, independent keys, legal overlaps, stale reads, contradictory read ordering, duplicate increment results, pending/uncertain writes, execution after caller timeout, definitely failed writes, malformed inputs, reporting failures and checker cancellation. Java tests cover completion ordering, pending calls, cancellation with late replies, metadata escaping, malformed successful payloads, tool errors, invalid histories and replay. Python verifier tests cover missing suites and methods, skipped or unsuccessful cases, malformed reports, and changes to Maven test selection.
 
-Porcupine is MIT-licensed; the Ratis adapter is Apache-2.0. The runner includes Ratis, Porcupine and Go license notices with its generated checker/report artifacts. Retain those notices when redistributing the binary.
+## Adding a state machine and model
+
+Use the counter as the simpler example. The register also shows conditional writes, application-level rejection and checking independent keys separately. Adding another application normally requires its Java history adapter, Go adapter/model, tests and a workload. The shared `ClientHistory`, Go history reader and checker do not need application-specific branches.
+
+### 1. Define the expected behavior
+
+Write down the initial state, each operation's arguments, its returned result and how it changes the state. Include rejected operations and any limits, such as integer overflow. The Go model should express these rules independently of the Java state machine so that the checker can detect implementation mistakes. Reuse the application's existing request/reply types and state machine where available.
+
+Choose a unique model name. The Java adapter's `getModel()` and the Go `modelRegistry` key must match. Agree on the JSON values for `initial`, `input` and `output`, and the names in `function`; the JSON need not match the application's network message format.
+
+### 2. Add the Java history adapter
+
+Implement [`HistoryAdapter<I, O>`](src/test/java/org/apache/ratis/robustness/HistoryAdapter.java), where `I` is the workload request type and `O` is its decoded reply type. `getInitialState()` supplies the starting state, `getFunction()` names the operation, `encodeInput()` and `encodeOutput()` produce history JSON, and `decodeReply()` validates and decodes the application reply. Use typed requests or enums for operations. Adapter methods must be thread-safe and must throw on malformed replies; use `JsonNull.INSTANCE` for an explicit JSON null.
+
+Follow [`CounterHistoryAdapter`](src/test/java/org/apache/ratis/robustness/CounterHistoryAdapter.java) for simple operations or [`RegisterHistoryAdapter`](src/test/java/org/apache/ratis/robustness/RegisterHistoryAdapter.java) for structured requests and replies. An application rejection, such as a rejected CAS, is still an `ok` history outcome when the RPC succeeds; preserve the rejection in `output` for the model to check.
+
+### 3. Add and register the Go model
+
+Add a Go file under `src/test/go` with typed commands, state and replies. Its adapter factory accepts the recorded initial JSON and returns a `modelAdapter`. Validate the initial state, decode requests in `DecodeInput`, decode replies in `DecodeOutput`, and reject missing or unexpected fields and unsupported operations. Add the factory to `modelRegistry` in [`model.go`](src/test/go/model.go).
+
+The adapter's `Model` supplies the initial state and checks each operation against the current state, returning the allowed next state. Check every result field that belongs to the application's behavior. Keep previous states unchanged when creating a next state. Follow [`counter.go`](src/test/go/counter.go) or [`register.go`](src/test/go/register.go), including their state comparison, hashing and report descriptions.
+
+Handle `ModelOutput.Outcome` explicitly: `ok` must match the recorded reply, `fail` must leave the state unchanged, and `unknown` must allow no effect or a legal application of the operation. An uncertain conditional write must still satisfy its condition. The existing models use `porcupine.NondeterministicModel` and `ToModel()` to represent those alternatives. A timeout alone does not justify `fail`.
+
+Leave `Partition` unset unless operations can be checked independently. The register partitions by key because each operation affects one independent key. A model with operations spanning keys must account for those dependencies; splitting it by key could hide violations.
+
+### 4. Test the adapter and model
+
+Add Go tests with histories that must pass and histories that must fail, including incorrect replies, illegal state changes, uncertain writes and rejected conditional operations where applicable. Test malformed JSON and invalid initial states as input errors. Use [`register_test.go`](src/test/go/register_test.go) for history examples and [`framework_test.go`](src/test/go/framework_test.go) for complete checker/report tests.
+
+Add Java tests for request encoding, reply decoding and malformed replies, following [`TestClientHistory`](src/test/java/org/apache/ratis/robustness/TestClientHistory.java). Include a history produced by the Java adapter and checked by the Go executable, following [`TestLinearizabilityChecker`](src/test/java/org/apache/ratis/robustness/TestLinearizabilityChecker.java), so differences between the two languages cannot go unnoticed.
+
+### 5. Add a concurrent Java workload
+
+Create a test under `src/test/java`, following [`TestCounterWithGrpc`](src/test/java/org/apache/ratis/grpc/TestCounterWithGrpc.java) or [`TestRegisterWithGrpc`](src/test/java/org/apache/ratis/robustness/TestRegisterWithGrpc.java). Start a cluster with the application's state machine and create one `ClientHistory` with the new adapter. Pass each public client call as the supplier to `history.record(...)`, so invocation is recorded before the call starts, and use the returned future to observe completion.
+
+Record reads and writes across all workers in that history. Preserve uncertain calls and keep internal RPC retries within one recorded operation. Save the history with `history.write(report)` in a `finally` block, record test failures as `harnessFailure` metadata, and require `LinearizabilityChecker.fromSystemProperties().check(report)` to return `VALID`. Assert that meaningful reads and writes succeeded; a valid history alone does not prove the intended workload ran.
+
+Start with concurrent operations without injected faults, then add relevant faults and recovery checks. Cover `COMMIT_INDEX`, `APPLIED_INDEX` and `REPLIED_INDEX`, with leader leases enabled and disabled, when testing linearizable reads. Follow the existing tests for seed and report-directory properties, recording faults, and cleanup.
+
+### 6. Run locally and include the tests in CI
+
+From the repository root, test the Go code and build the checker:
+
+```bash
+go -C ratis-robustness/src/test/go test -race ./...
+mkdir -p target/robustness
+go -C ratis-robustness/src/test/go build -o "$PWD/target/robustness/linearizability-checker" .
+```
+
+Run the new Java suite directly with Maven, replacing `TestYourStateMachineWithGrpc` with its class name:
+
+```bash
+mvn -pl ratis-robustness -am -Probustness-tests \
+  -Dtest=TestYourStateMachineWithGrpc test
+```
+
+Add required Java suites or methods to the `robustness-tests` profile's `<test>` property in the [root POM](../pom.xml). If the workload should also run in stress mode, add its selection to `robustness-stress`, which replaces the bounded selection. The Python verifier reads these selections; it needs no application-specific list. Keep CI workloads bounded and document any new settings and coverage here.
+
+Run `dev-support/checks/robustness.sh` to verify the complete required suite. Use the [offline replay command](#reports-and-offline-replay) with a saved `history.json` to investigate a failure without restarting the cluster.

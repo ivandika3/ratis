@@ -51,11 +51,25 @@ rm -f "$ROOT"/ratis-examples/target/surefire-reports/TEST-*.xml
   go test -race ./...
   go build -trimpath -o "$REPORT_DIR/linearizability-checker" .
   porcupine_dir="$(go list -m -f '{{.Dir}}' github.com/anishathalye/porcupine)"
+  porcupine_version="$(go list -m -f '{{.Version}}' github.com/anishathalye/porcupine)"
   cp -f "$porcupine_dir/LICENSE.md" "$REPORT_DIR/PORCUPINE-LICENSE.txt"
   go_root="$(go env GOROOT)"
+  go_version="$(go env GOVERSION)"
   cp -f "$go_root/LICENSE" "$REPORT_DIR/GO-LICENSE.txt"
+  cp -f "$ROOT/LICENSE" "$ROOT/NOTICE" "$REPORT_DIR/"
+  cat >> "$REPORT_DIR/LICENSE" <<EOF
+
+The linearizability-checker binary bundles the following third-party components:
+
+Porcupine $porcupine_version (https://github.com/anishathalye/porcupine)
+Licensed under the MIT License. See PORCUPINE-LICENSE.txt for the full license
+and copyright notice.
+
+Go runtime and standard library $go_version (https://go.dev/)
+Licensed under the BSD 3-Clause License. See GO-LICENSE.txt for the full license
+and copyright notice.
+EOF
 ) 2>&1 | tee "$REPORT_DIR/go-output.log"
-cp -f "$ROOT/LICENSE" "$ROOT/NOTICE" "$REPORT_DIR/"
 
 revision="$(git rev-parse HEAD 2>/dev/null || true)"
 dirty=unknown

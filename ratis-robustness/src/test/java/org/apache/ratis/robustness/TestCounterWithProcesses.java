@@ -60,7 +60,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** Actual process termination and suspension, with the recorder surviving independently of the Raft servers. */
 @Timeout(180)
 @EnabledIfSystemProperty(named = "ratis.robustness.enabled", matches = "true")
-public class TestRobustnessWithProcesses extends BaseTest {
+public class TestCounterWithProcesses extends BaseTest {
   static Stream<Arguments> crashModes() {
     return Stream.of(Type.values()).flatMap(type -> Stream.of(false, true).flatMap(lease ->
         Stream.of(false, true).map(snapshot -> Arguments.of(type, lease, snapshot))));
