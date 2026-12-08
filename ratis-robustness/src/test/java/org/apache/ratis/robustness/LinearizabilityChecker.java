@@ -66,7 +66,7 @@ public final class LinearizabilityChecker {
     requireExecutable();
     final Path report = directory.toAbsolutePath();
     Files.createDirectories(report);
-    // A failed/repeated invocation must not accidentally consume an earlier verdict.
+    // Clear stale reports even if the subprocess fails before reaching its own report preparation.
     for (String file : new String[]{"verdict.txt", "result.json", "normalized.json", "history.html", "checker-timeout.txt"}) {
       Files.deleteIfExists(report.resolve(file));
     }

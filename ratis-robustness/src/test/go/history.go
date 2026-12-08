@@ -63,27 +63,54 @@ type Fault struct {
 	ElapsedNanos *int64 `json:"elapsedNanos,omitempty"`
 }
 
-// loadHistory saves the original input before decoding it so malformed histories remain available for replay.
-func loadHistory(path, output string) (History, error) {
+// readHistoryFile bounds input size before any report files can replace it.
+func readHistoryFile(path string) ([]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return History{}, err
+		return nil, err
 	}
 	data, err := io.ReadAll(io.LimitReader(file, 16*1024*1024+1))
 	closeErr := file.Close()
 	if err != nil {
-		return History{}, err
+		return nil, err
 	}
 	if closeErr != nil {
-		return History{}, closeErr
+		return nil, closeErr
 	}
 	if len(data) > 16*1024*1024 {
-		return History{}, fmt.Errorf("history exceeds 16 MiB")
+		return nil, fmt.Errorf("history exceeds 16 MiB")
+	}
+	return data, nil
+}
+
+// writeHistory replaces the saved input atomically, including when it aliases an earlier generated report.
+func writeHistory(output string, data []byte) error {
+	file, err := os.CreateTemp(output, ".history-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeError := file.Write(data)
+	closeError := file.Close()
+	if writeError != nil {
+		return writeError
+	}
+	if closeError != nil {
+		return closeError
+	}
+	return os.Rename(file.Name(), filepath.Join(output, "history.json"))
+}
+
+// loadHistory saves the original input before decoding it so malformed histories remain available for replay.
+func loadHistory(path, output string) (History, error) {
+	data, err := readHistoryFile(path)
+	if err != nil {
+		return History{}, err
 	}
 	if err := os.MkdirAll(output, 0755); err != nil {
 		return History{}, err
 	}
-	if err := os.WriteFile(filepath.Join(output, "history.json"), data, 0644); err != nil {
+	if err := writeHistory(output, data); err != nil {
 		return History{}, err
 	}
 	var history History

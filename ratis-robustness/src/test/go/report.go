@@ -17,10 +17,68 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 )
+
+// prepareReports preserves colliding input before replacing generated reports.
+// If preserving input fails, only stdout may report the error; file publication could overwrite the input.
+func prepareReports(opts options) (options, error) {
+	if opts.output == "" {
+		return opts, nil
+	}
+	if err := os.MkdirAll(opts.output, 0755); err != nil {
+		return opts, err
+	}
+	names := []string{"normalized.json", "history.html", "verdict.txt", "result.json"}
+	inputPath, err := filepath.Abs(opts.history)
+	if err != nil {
+		opts.output = ""
+		return opts, err
+	}
+	inputInfo, _ := os.Stat(opts.history)
+	for _, name := range names {
+		path := filepath.Join(opts.output, name)
+		absolute, err := filepath.Abs(path)
+		if err != nil {
+			opts.output = ""
+			return opts, err
+		}
+		info, _ := os.Stat(path)
+		if (opts.history != "" && absolute == inputPath) ||
+			(inputInfo != nil && info != nil && os.SameFile(inputInfo, info)) {
+			data, err := readHistoryFile(opts.history)
+			if err == nil {
+				err = writeHistory(opts.output, data)
+			}
+			if err != nil {
+				opts.output = ""
+				return opts, err
+			}
+			opts.history = filepath.Join(opts.output, "history.json")
+			break
+		}
+	}
+	for _, name := range names {
+		path := filepath.Join(opts.output, name)
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return opts, err
+		}
+		if info.IsDir() {
+			return opts, fmt.Errorf("generated report path is a directory: %s", path)
+		}
+		if err := os.Remove(path); err != nil {
+			return opts, err
+		}
+	}
+	return opts, nil
+}
 
 type Result struct {
 	Version       int    `json:"version"`

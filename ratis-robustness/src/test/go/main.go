@@ -54,6 +54,11 @@ func parseOptions(args []string) (options, error) {
 func run(args []string, stdout io.Writer) int {
 	opts, err := parseOptions(args)
 	result := Result{Version: 1, Checker: "porcupine/v1.3.1", Result: "error"}
+	prepared, preparationError := prepareReports(opts)
+	opts = prepared
+	if preparationError != nil {
+		err = preparationError
+	}
 	if err == nil {
 		err = checkHistory(opts, &result)
 	}
