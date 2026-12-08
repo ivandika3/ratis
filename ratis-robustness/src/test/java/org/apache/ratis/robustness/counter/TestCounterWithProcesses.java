@@ -25,7 +25,7 @@ import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.robustness.ClientHistory;
-import org.apache.ratis.robustness.RobustnessRun;
+import org.apache.ratis.robustness.LinearizabilityTestRun;
 import org.apache.ratis.robustness.counter.CounterHistoryAdapter.Operation;
 import org.apache.ratis.server.RaftServerConfigKeys.Read.ReadIndex.Type;
 import org.apache.ratis.util.JavaUtils;
@@ -93,7 +93,7 @@ public class TestCounterWithProcesses extends BaseTest {
     final long seed = Long.getLong("ratis.robustness.seed", 1);
     final int count = Integer.getInteger("ratis.robustness.operations", 30);
     assertTrue(count >= 10 && count <= 1000, "operations per worker must be between 10 and 1000");
-    final RobustnessRun<Operation, Long> run = RobustnessRun.create(CounterHistoryAdapter.INSTANCE,
+    final LinearizabilityTestRun<Operation, Long> run = LinearizabilityTestRun.create(CounterHistoryAdapter.INSTANCE,
         "PROCESS-" + (pause? "PAUSE" : "CRASH") + "-" + type + "-snapshot" + snapshot + "-lease" + lease, seed);
     final Path report = run.getReportDirectory();
     final ClientHistory<Operation, Long> history = run.getHistory();

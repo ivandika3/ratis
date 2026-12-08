@@ -31,7 +31,7 @@ import org.apache.ratis.robustness.ClientHistory;
 import org.apache.ratis.robustness.counter.CounterHistoryAdapter.Operation;
 import org.apache.ratis.examples.counter.CounterCommand;
 import org.apache.ratis.examples.counter.server.CounterStateMachine;
-import org.apache.ratis.robustness.RobustnessRun;
+import org.apache.ratis.robustness.LinearizabilityTestRun;
 import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.RaftServerConfigKeys.Read.ReadIndex.Type;
@@ -167,7 +167,7 @@ public class TestCounterWithGrpc extends BaseTest {
     final int operationsPerWorker = Integer.getInteger("ratis.robustness.operations", 30);
     assertTrue(operationsPerWorker >= 10 && operationsPerWorker <= 1000,
         "operations per worker must be between 10 and 1000");
-    final RobustnessRun<Operation, Long> run = RobustnessRun.create(CounterHistoryAdapter.INSTANCE,
+    final LinearizabilityTestRun<Operation, Long> run = LinearizabilityTestRun.create(CounterHistoryAdapter.INSTANCE,
         scenario + "-" + readIndexType + "-lease" + leaderLeaseEnabled, seed);
     final Path report = run.getReportDirectory();
     final ClientHistory<Operation, Long> history = run.getHistory();

@@ -45,7 +45,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 public class TestGrpcFaultInjection extends BaseTest {
   @Test
   public void testLostWriteReplyAndDelayedStreamDoNotDuplicateOrReorderWrites() throws Exception {
-    final RobustnessRun<Operation, Long> run = RobustnessRun.create(CounterHistoryAdapter.INSTANCE,
+    final LinearizabilityTestRun<Operation, Long> run = LinearizabilityTestRun.create(CounterHistoryAdapter.INSTANCE,
         "GRPC-FAULT-INJECTION", Long.getLong("ratis.robustness.seed", 1));
     final ClientHistory<Operation, Long> history = run.getHistory();
     final GrpcFaultInjection faults = new GrpcFaultInjection(history);

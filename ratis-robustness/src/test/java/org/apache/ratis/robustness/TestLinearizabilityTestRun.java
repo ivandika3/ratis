@@ -49,12 +49,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @EnabledIfSystemProperty(named = "ratis.robustness.enabled", matches = "true")
-public class TestRobustnessRun {
+public class TestLinearizabilityTestRun {
   @TempDir
   private Path directory;
 
-  private RobustnessRun<Operation, Long> run(Path report, LinearizabilityChecker checker) {
-    return new RobustnessRun<>(CounterHistoryAdapter.INSTANCE, report, 42, checker);
+  private LinearizabilityTestRun<Operation, Long> run(Path report, LinearizabilityChecker checker) {
+    return new LinearizabilityTestRun<>(CounterHistoryAdapter.INSTANCE, report, 42, checker);
   }
 
   private LinearizabilityChecker missingChecker() {
@@ -77,7 +77,7 @@ public class TestRobustnessRun {
 
   @Test
   public void testSuccessSavesMetadataAndChecksAfterCleanup() throws Exception {
-    final RobustnessRun<Operation, Long> run = run(directory, LinearizabilityChecker.fromSystemProperties());
+    final LinearizabilityTestRun<Operation, Long> run = run(directory, LinearizabilityChecker.fromSystemProperties());
     run.execute(() -> query(run.getHistory(), 0), () -> {
       assertFalse(Files.exists(directory.resolve("result.json")));
       run.getHistory().putMetadata("cleanup", "complete");
@@ -96,7 +96,7 @@ public class TestRobustnessRun {
 
   @Test
   public void testWorkloadFailureSavesHistoryAndSkipsChecker() throws Exception {
-    final RobustnessRun<Operation, Long> run = run(directory, missingChecker());
+    final LinearizabilityTestRun<Operation, Long> run = run(directory, missingChecker());
     final IOException original = new IOException("workload failed");
     final AtomicBoolean cleaned = new AtomicBoolean();
     assertSame(original, assertThrows(IOException.class, () -> run.execute(() -> {
@@ -111,7 +111,7 @@ public class TestRobustnessRun {
 
   @Test
   public void testCleanupFailureSavesHistoryAndSkipsChecker() throws Exception {
-    final RobustnessRun<Operation, Long> run = run(directory, missingChecker());
+    final LinearizabilityTestRun<Operation, Long> run = run(directory, missingChecker());
     final IOException original = new IOException("cleanup failed");
     assertSame(original, assertThrows(IOException.class, () -> run.execute(() -> query(run.getHistory(), 0), () -> {
       throw original;
@@ -121,7 +121,7 @@ public class TestRobustnessRun {
 
   @Test
   public void testTrafficAssertionFailureIsPreserved() throws Exception {
-    final RobustnessRun<Operation, Long> run = run(directory, missingChecker());
+    final LinearizabilityTestRun<Operation, Long> run = run(directory, missingChecker());
     final AssertionError original = new AssertionError("insufficient successful writes");
     assertSame(original, assertThrows(AssertionError.class, () -> run.execute(() -> {
       query(run.getHistory(), 0);
@@ -134,7 +134,7 @@ public class TestRobustnessRun {
   public void testCleanupAndSaveFailuresDoNotReplaceWorkloadFailure() throws Exception {
     final Path blocked = directory.resolve("blocked");
     Files.write(blocked, new byte[]{1});
-    final RobustnessRun<Operation, Long> run = run(blocked, missingChecker());
+    final LinearizabilityTestRun<Operation, Long> run = run(blocked, missingChecker());
     final AssertionError original = new AssertionError("workload failed");
     final IOException cleanup = new IOException("cleanup failed");
     assertSame(original, assertThrows(AssertionError.class, () -> run.execute(() -> {
@@ -151,7 +151,7 @@ public class TestRobustnessRun {
   public void testSaveFailureAfterSuccessfulWorkloadIsPropagated() throws Exception {
     final Path blocked = directory.resolve("blocked");
     Files.write(blocked, new byte[]{1});
-    final RobustnessRun<Operation, Long> run = run(blocked, missingChecker());
+    final LinearizabilityTestRun<Operation, Long> run = run(blocked, missingChecker());
     final AtomicBoolean cleaned = new AtomicBoolean();
     final IOException failure = assertThrows(IOException.class,
         () -> run.execute(() -> query(run.getHistory(), 0), () -> cleaned.set(true)));
@@ -161,7 +161,7 @@ public class TestRobustnessRun {
 
   @Test
   public void testInvalidHistoryFailsWithReportsRetained() throws Exception {
-    final RobustnessRun<Operation, Long> run = run(directory, LinearizabilityChecker.fromSystemProperties());
+    final LinearizabilityTestRun<Operation, Long> run = run(directory, LinearizabilityChecker.fromSystemProperties());
     assertThrows(AssertionError.class, () -> run.execute(() -> query(run.getHistory(), 1)));
     assertFalse(history().getAsJsonObject("metadata").has("harnessFailure"));
     assertEquals("invalid", new String(Files.readAllBytes(directory.resolve("verdict.txt")),
@@ -180,7 +180,7 @@ public class TestRobustnessRun {
         + "exit 2\n";
     Files.write(executable, script.getBytes(StandardCharsets.UTF_8));
     assertTrue(executable.toFile().setExecutable(true));
-    final RobustnessRun<Operation, Long> run = run(directory, new LinearizabilityChecker(executable, 1000));
+    final LinearizabilityTestRun<Operation, Long> run = run(directory, new LinearizabilityChecker(executable, 1000));
     assertThrows(AssertionError.class, () -> run.execute(() -> query(run.getHistory(), 0)));
     assertEquals("inconclusive", new String(Files.readAllBytes(directory.resolve("verdict.txt")),
         StandardCharsets.UTF_8).trim());
@@ -189,7 +189,7 @@ public class TestRobustnessRun {
 
   @Test
   public void testCheckerFailureKeepsTheSavedHistory() throws Exception {
-    final RobustnessRun<Operation, Long> run = run(directory, missingChecker());
+    final LinearizabilityTestRun<Operation, Long> run = run(directory, missingChecker());
     final IOException failure = assertThrows(IOException.class, () -> run.execute(() -> query(run.getHistory(), 0)));
     assertTrue(failure.getMessage().contains("executable"), failure.toString());
     assertEquals(1, history().getAsJsonArray("operations").size());

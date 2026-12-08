@@ -28,19 +28,20 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /** Common setup, evidence retention and checking for one recorded workload. */
-public final class RobustnessRun<I, O> {
+public final class LinearizabilityTestRun<I, O> {
   private final ClientHistory<I, O> history;
   private final Path reportDirectory;
   private final LinearizabilityChecker checker;
 
-  public static <I, O> RobustnessRun<I, O> create(HistoryAdapter<I, O> adapter, String name, long seed)
+  public static <I, O> LinearizabilityTestRun<I, O> create(HistoryAdapter<I, O> adapter, String name, long seed)
       throws IOException {
     final Path report = Paths.get(System.getProperty("ratis.robustness.reports", "target/robustness/histories"))
         .resolve(Objects.requireNonNull(name, "name") + "-seed" + seed + "-" + UUID.randomUUID());
-    return new RobustnessRun<>(adapter, report, seed, LinearizabilityChecker.fromSystemProperties());
+    return new LinearizabilityTestRun<>(adapter, report, seed, LinearizabilityChecker.fromSystemProperties());
   }
 
-  public RobustnessRun(HistoryAdapter<I, O> adapter, Path reportDirectory, long seed, LinearizabilityChecker checker) {
+  public LinearizabilityTestRun(HistoryAdapter<I, O> adapter, Path reportDirectory, long seed,
+      LinearizabilityChecker checker) {
     this.history = new ClientHistory<>(adapter);
     this.reportDirectory = Objects.requireNonNull(reportDirectory, "reportDirectory").toAbsolutePath();
     this.checker = Objects.requireNonNull(checker, "checker");

@@ -32,7 +32,7 @@ import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.retry.RetryPolicies;
 import org.apache.ratis.robustness.ClientHistory;
 import org.apache.ratis.robustness.GrpcFaultInjection;
-import org.apache.ratis.robustness.RobustnessRun;
+import org.apache.ratis.robustness.LinearizabilityTestRun;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.RaftServerConfigKeys.Read.ReadIndex.Type;
 import org.apache.ratis.server.impl.BlockRequestHandlingInjection;
@@ -130,9 +130,10 @@ public class TestRegisterWithGrpc extends BaseTest {
     assertTrue(operations >= 10 && operations <= 300, "operations must be between 10 and 300");
     assertTrue(cycles >= (campaign? 3 : 1) && cycles <= 12, "campaign cycles must be between 3 and 12");
     assertTrue(operations >= cycles * 4, "Provide at least four operations per cycle");
-    final RobustnessRun<RegisterStateMachine.Request, RegisterStateMachine.Reply> run = RobustnessRun.create(
-        RegisterHistoryAdapter.INSTANCE,
-        "REGISTER-" + (campaign? "CAMPAIGN" : "CONCURRENT") + "-" + type + "-lease" + lease + "-keys" + keyCount, seed);
+    final LinearizabilityTestRun<RegisterStateMachine.Request, RegisterStateMachine.Reply> run =
+        LinearizabilityTestRun.create(RegisterHistoryAdapter.INSTANCE,
+            "REGISTER-" + (campaign? "CAMPAIGN" : "CONCURRENT") + "-" + type + "-lease" + lease
+                + "-keys" + keyCount, seed);
     final Path report = run.getReportDirectory();
     final ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history = run.getHistory();
     history.putMetadata("baseSeed", Long.toString(baseSeed));
