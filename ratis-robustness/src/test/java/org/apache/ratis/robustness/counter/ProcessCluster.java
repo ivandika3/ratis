@@ -28,6 +28,7 @@ import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.retry.RetryPolicies;
 import org.apache.ratis.rpc.SupportedRpcType;
 import org.apache.ratis.server.RaftServerConfigKeys.Read.ReadIndex.Type;
+import org.apache.ratis.server.storage.RaftStorage.StartupOption;
 import org.apache.ratis.util.NetUtils;
 import org.apache.ratis.util.TimeDuration;
 
@@ -103,12 +104,11 @@ final class ProcessCluster implements AutoCloseable {
         Paths.get(System.getProperty("java.home"), "bin", "java").toString(), "-Xmx256m",
         "-Djava.net.preferIPv4Stack=true", "-cp",
         System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
-        RaftServerProcess.class.getName(), peer.toString(), group.getGroupId().getUuid().toString(),
-        directory.resolve("storage").resolve(peer.toString()).toString(), Boolean.toString(format),
-        Boolean.toString(lease), ready(peer).toString(), readIndexType.name()));
-    for (RaftPeer server : group.getPeers()) {
-      command.add(server.getId() + "=" + server.getAddress());
-    }
+        RaftServerProcess.class.getName()));
+    final ServerArguments arguments = new ServerArguments(peer, group,
+        directory.resolve("storage").resolve(peer.toString()), format? StartupOption.FORMAT : StartupOption.RECOVER,
+        lease, ready(peer), readIndexType);
+    command.addAll(Arrays.asList(arguments.toArray()));
     final Process process = new ProcessBuilder(command).redirectErrorStream(true)
         .redirectOutput(ProcessBuilder.Redirect.appendTo(directory.resolve(peer + ".log").toFile())).start();
     processes.put(peer, process);

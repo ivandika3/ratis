@@ -19,6 +19,8 @@ package org.apache.ratis.robustness.register;
 
 import org.apache.ratis.examples.register.RegisterCommand;
 import org.apache.ratis.examples.register.RegisterStateMachine;
+import org.apache.ratis.examples.register.RegisterStateMachine.Request;
+import org.apache.ratis.examples.register.RegisterStateMachine.Reply;
 import org.apache.ratis.BaseTest;
 import org.apache.ratis.RaftTestUtil;
 import org.apache.ratis.client.RaftClient;
@@ -31,6 +33,7 @@ import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.retry.RetryPolicies;
 import org.apache.ratis.robustness.ClientHistory;
+import org.apache.ratis.robustness.Cleanup;
 import org.apache.ratis.robustness.GrpcFaultInjection;
 import org.apache.ratis.robustness.LinearizabilityTestRun;
 import org.apache.ratis.server.RaftServerConfigKeys;
@@ -44,6 +47,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -70,6 +74,24 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** Complete versioned-register histories across contention and repeated, overlapping faults. */
 @EnabledIfSystemProperty(named = "ratis.robustness.enabled", matches = "true")
 public class TestRegisterWithGrpc extends BaseTest {
+  private enum FaultScenario {
+    /** Concurrent traffic without fault injection. */
+    NONE,
+    /** Lose a write reply while one follower is isolated. */
+    FOLLOWER_ISOLATION,
+    /** Delay a request while quorum is unavailable. */
+    QUORUM_LOSS,
+    /** Delay a reply while the leader recovers from a snapshot. */
+    SNAPSHOT_RESTART
+  }
+
+  private static final FaultScenario[] CAMPAIGN_SCENARIOS = {
+      FaultScenario.FOLLOWER_ISOLATION, FaultScenario.QUORUM_LOSS, FaultScenario.SNAPSHOT_RESTART
+  };
+  private static final RegisterCommand[] WORKER_COMMANDS = {
+      RegisterCommand.GET, RegisterCommand.PUT, RegisterCommand.CAS
+  };
+
   private static final class Phase {
     private final CountDownLatch start = new CountDownLatch(1);
     private final CountDownLatch issued;
@@ -108,8 +130,8 @@ public class TestRegisterWithGrpc extends BaseTest {
     run(type, lease, Boolean.getBoolean("ratis.robustness.stress")? 8 : 1, true, round);
   }
 
-  private static CompletableFuture<RegisterStateMachine.Reply> send(ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history, int worker,
-      RaftClient client, RegisterStateMachine.Request request, RaftPeerId peer) {
+  private static CompletableFuture<Reply> send(ClientHistory<Request, Reply> history, int worker,
+      RaftClient client, Request request, RaftPeerId peer) {
     return history.record(worker, client.getId().toString(), request, peer == null? "leader" : peer.toString(),
         () -> request.getCommand() == RegisterCommand.GET? client.async().sendReadOnly(request.toMessage(), peer)
             : client.async().send(request.toMessage()));
@@ -130,12 +152,12 @@ public class TestRegisterWithGrpc extends BaseTest {
     assertTrue(operations >= 10 && operations <= 300, "operations must be between 10 and 300");
     assertTrue(cycles >= (campaign? 3 : 1) && cycles <= 12, "campaign cycles must be between 3 and 12");
     assertTrue(operations >= cycles * 4, "Provide at least four operations per cycle");
-    final LinearizabilityTestRun<RegisterStateMachine.Request, RegisterStateMachine.Reply> run =
+    final LinearizabilityTestRun<Request, Reply> run =
         LinearizabilityTestRun.create(RegisterHistoryAdapter.INSTANCE,
             "REGISTER-" + (campaign? "CAMPAIGN" : "CONCURRENT") + "-" + type + "-lease" + lease
                 + "-keys" + keyCount, seed);
     final Path report = run.getReportDirectory();
-    final ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history = run.getHistory();
+    final ClientHistory<Request, Reply> history = run.getHistory();
     history.putMetadata("baseSeed", Long.toString(baseSeed));
     history.putMetadata("round", Integer.toString(round));
     history.putMetadata("readIndex", type.name());
@@ -164,7 +186,8 @@ public class TestRegisterWithGrpc extends BaseTest {
         history.putMetadata("group", cluster.getGroup().toString());
         RaftTestUtil.waitForLeader(cluster);
         exerciseABA(cluster, history);
-        exercise(cluster, history, faults, workerCount, operations, keyCount, cycles, campaign, seed);
+        new TestRun(cluster, history, faults, workerCount, operations, keyCount, cycles, campaign, seed)
+            .execute();
       }
       assertTrue(history.countSuccessful("get") > 3, "Insufficient successful reads; " + report);
       assertTrue(history.countSuccessful("cas") > 1, "Insufficient CAS coverage; " + report);
@@ -174,229 +197,322 @@ public class TestRegisterWithGrpc extends BaseTest {
     });
   }
 
-  private void exerciseABA(MiniRaftCluster cluster, ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history) throws Exception {
+  private void exerciseABA(MiniRaftCluster cluster, ClientHistory<Request, Reply> history) throws Exception {
     try (RaftClient client = client(cluster)) {
-      final long first = send(history, 100, client, RegisterStateMachine.Request.put("key0", "A"), null)
+      final long first = send(history, 100, client, Request.put("key0", "A"), null)
           .get(10, TimeUnit.SECONDS).getVersion();
-      send(history, 100, client, RegisterStateMachine.Request.get("key0"), null).get(10, TimeUnit.SECONDS);
-      send(history, 100, client, RegisterStateMachine.Request.put("key0", "B"), null).get(10, TimeUnit.SECONDS);
-      send(history, 100, client, RegisterStateMachine.Request.put("key0", "A"), null).get(10, TimeUnit.SECONDS);
-      final RegisterStateMachine.Reply rejected = send(history, 100, client,
-          RegisterStateMachine.Request.cas("key0", "stale", first), null).get(10, TimeUnit.SECONDS);
+      send(history, 100, client, Request.get("key0"), null).get(10, TimeUnit.SECONDS);
+      send(history, 100, client, Request.put("key0", "B"), null).get(10, TimeUnit.SECONDS);
+      send(history, 100, client, Request.put("key0", "A"), null).get(10, TimeUnit.SECONDS);
+      final Reply rejected = send(history, 100, client,
+          Request.cas("key0", "stale", first), null).get(10, TimeUnit.SECONDS);
       assertFalse(rejected.isSuccess(), "ABA must invalidate the original version");
       assertEquals("A", rejected.getValue());
       assertEquals(first + 2, rejected.getVersion());
-      assertTrue(send(history, 100, client, RegisterStateMachine.Request.cas("key0", "accepted", first + 2), null)
+      assertTrue(send(history, 100, client, Request.cas("key0", "accepted", first + 2), null)
           .get(10, TimeUnit.SECONDS).isSuccess());
     }
   }
 
-  private void exercise(MiniRaftClusterWithGrpc cluster, ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history, GrpcFaultInjection faults,
-      int workers, int operations, int keys, int cycles, boolean campaign, long seed) throws Exception {
-    final List<Phase> phases = new ArrayList<>();
-    final List<Integer> faultModes = new ArrayList<>();
-    final Random seeds = new Random(seed);
-    final long faultSeed = seeds.nextLong();
-    final Random faultRandom = new Random(faultSeed);
-    history.putMetadata("faultSeed", Long.toString(faultSeed));
-    for (int i = 0; i < cycles; i++) {
-      phases.add(new Phase(workers));
-      faultModes.add(i % 3);
+  /** State and steps for one concurrent register workload. */
+  private final class TestRun {
+    private final MiniRaftClusterWithGrpc cluster;
+    private final ClientHistory<Request, Reply> history;
+    private final GrpcFaultInjection faults;
+    private final int workerCount;
+    private final int operations;
+    private final int keyCount;
+    private final long seed;
+    private final Random seeds;
+    private final Random faultRandom;
+    private final List<Cycle> cycles = new ArrayList<>();
+    private final List<RaftPeerId> peers = new ArrayList<>();
+    private final List<Worker> workers = new ArrayList<>();
+    private final List<Future<?>> tasks = new ArrayList<>();
+    private final ExecutorService executor;
+    private final AtomicInteger successfulReads = new AtomicInteger();
+    private final AtomicInteger acceptedCas = new AtomicInteger();
+    private final AtomicInteger rejectedCas = new AtomicInteger();
+
+    private TestRun(MiniRaftClusterWithGrpc cluster,
+        ClientHistory<Request, Reply> history, GrpcFaultInjection faults,
+        int workerCount, int operations, int keyCount, int cycleCount, boolean campaign, long seed) {
+      this.cluster = cluster;
+      this.history = history;
+      this.faults = faults;
+      this.workerCount = workerCount;
+      this.operations = operations;
+      this.keyCount = keyCount;
+      this.seed = seed;
+      seeds = new Random(seed);
+      final long faultSeed = seeds.nextLong();
+      faultRandom = new Random(faultSeed);
+      history.putMetadata("faultSeed", Long.toString(faultSeed));
+      final List<FaultScenario> scenarios = new ArrayList<>();
+      for (int i = 0; i < cycleCount; i++) {
+        scenarios.add(campaign? CAMPAIGN_SCENARIOS[i % CAMPAIGN_SCENARIOS.length] : FaultScenario.NONE);
+      }
+      Collections.shuffle(scenarios, faultRandom);
+      history.putMetadata("faultSchedule", campaign? scenarios.toString() : "[]");
+      for (int i = 0; i < cycleCount; i++) {
+        cycles.add(new Cycle(i, scenarios.get(i)));
+      }
+      for (RaftPeer peer : cluster.getGroup().getPeers()) {
+        peers.add(peer.getId());
+      }
+      executor = Executors.newFixedThreadPool(workerCount);
     }
-    Collections.shuffle(faultModes, faultRandom);
-    history.putMetadata("faultSchedule", campaign? faultModes.toString() : "[]");
-    final List<RaftPeerId> peers = new ArrayList<>();
-    for (RaftPeer peer : cluster.getGroup().getPeers()) {
-      peers.add(peer.getId());
+
+    private void execute() throws Exception {
+      try (AutoCloseable ignored = this::stopWorkers) {
+        startWorkers();
+        for (Cycle cycle : cycles) {
+          cycle.execute();
+        }
+        for (Future<?> task : tasks) {
+          task.get(10, TimeUnit.SECONDS);
+        }
+        assertTrue(successfulReads.get() > 0, "Concurrent workers completed no reads");
+        assertTrue(acceptedCas.get() > 0, "Concurrent workers completed no accepted CAS");
+        assertTrue(rejectedCas.get() > 0, "Concurrent workers completed no rejected CAS");
+      }
     }
-    final ExecutorService executor = Executors.newFixedThreadPool(workers);
-    final List<Future<?>> tasks = new ArrayList<>();
-    final List<RaftClient> initialClients = new ArrayList<>();
-    final AtomicInteger successfulReads = new AtomicInteger();
-    final AtomicInteger acceptedCas = new AtomicInteger();
-    final AtomicInteger rejectedCas = new AtomicInteger();
-    try {
-      for (int worker = 0; worker < workers; worker++) {
-        final int id = worker;
+
+    private void startWorkers() throws Exception {
+      for (int id = 0; id < workerCount; id++) {
         final long workerSeed = seeds.nextLong();
-        history.putMetadata("workerSeed." + worker, Long.toString(workerSeed));
-        final RaftClient initial = client(cluster);
-        initialClients.add(initial);
-        send(history, id, initial, RegisterStateMachine.Request.get("key0"), null).get(10, TimeUnit.SECONDS);
+        history.putMetadata("workerSeed." + id, Long.toString(workerSeed));
+        final Worker worker = new Worker(id, workerSeed);
+        workers.add(worker);
+        send(history, id, worker.current, Request.get("key0"), null).get(10, TimeUnit.SECONDS);
         tasks.add(executor.submit(() -> {
-          RaftClient current = initial;
-          final Random random = new Random(workerSeed);
-          final Map<String, Long> versions = new HashMap<>();
-          try {
-            for (int phaseIndex = 0; phaseIndex < phases.size(); phaseIndex++) {
-              final Phase phase = phases.get(phaseIndex);
-              phase.start.await();
-              try {
-                final int phaseOperations = operations / cycles + (phaseIndex < operations % cycles? 1 : 0);
-                for (int n = 0; n < phaseOperations; n++) {
-                  final int keyIndex = n == 0? (int)Math.floorMod(seed + id + phaseIndex, (long)keys)
-                      : n < 4? 0 : random.nextInt(keys);
-                  final String key = "key" + keyIndex;
-                  final String value = "worker" + id + "-cycle" + phaseIndex + "-op" + n;
-                  final int choice = n == 0? 1 : n == 1? 0 : n < 4? 2 : random.nextInt(3);
-                  final RegisterStateMachine.Request input = choice == 0? RegisterStateMachine.Request.get(key)
-                      : choice == 1? RegisterStateMachine.Request.put(key, value)
-                      : RegisterStateMachine.Request.cas(key, value, n == 3? 0 : versions.getOrDefault(key, 0L));
-                  final CompletableFuture<RegisterStateMachine.Reply> request = send(history, id, current, input,
-                      choice == 0? peers.get(random.nextInt(peers.size())) : null);
-                  if (choice != 0) {
-                    request.whenComplete((reply, failure) -> {
-                      if (failure != null) {
-                        phase.failedWrite.countDown();
-                      }
-                    });
-                  }
-                  if (n == 0) {
-                    phase.issued.countDown();
-                  }
-                  try {
-                    final RegisterStateMachine.Reply reply = request.get(6, TimeUnit.SECONDS);
-                    versions.put(key, reply.getVersion());
-                    if (choice == 0) {
-                      successfulReads.incrementAndGet();
-                    } else if (choice == 2) {
-                      (reply.isSuccess()? acceptedCas : rejectedCas).incrementAndGet();
-                    }
-                  } catch (ExecutionException | TimeoutException e) {
-                    request.cancel(false);
-                    current.close();
-                    // Keep at most one unresolved call per worker during an outage.
-                    phase.healed.await();
-                    current = client(cluster);
-                  }
-                }
-              } finally {
-                phase.done.countDown();
-              }
-            }
-          } finally {
-            current.close();
-          }
+          worker.execute();
           return null;
         }));
       }
-      for (int cycle = 0; cycle < cycles; cycle++) {
-        final Phase phase = phases.get(cycle);
-        final int mode = faultModes.get(cycle);
-        final List<RaftPeerId> blocked = new ArrayList<>();
-        RaftPeerId stopped = null;
-        long stoppedSnapshotIndex = -1;
-        final int before = faults.getInjectedCount();
-        if (campaign) {
-          history.fault("cycle-start", "cycle=" + cycle + ", mode=" + mode);
-          final int delayMillis = 50 + faultRandom.nextInt(201);
-          if (mode == 0) {
-            faults.loseNextWriteReply();
-          } else if (mode == 1) {
-            faults.delayNextRequest(delayMillis);
-          } else {
-            faults.delayNextReply(delayMillis);
-          }
-          final RaftPeerId leader = RaftTestUtil.waitForLeader(cluster).getId();
-          if (mode == 2) {
-            final long snapshot = cluster.getDivision(leader).getStateMachine().takeSnapshot();
-            stoppedSnapshotIndex = snapshot;
-            history.fault("snapshot", leader + ", index=" + snapshot);
-            history.fault("stop", leader.toString());
-            cluster.killServer(leader);
-            stopped = leader;
-          } else {
-            final List<RaftPeerId> partitionPeers = new ArrayList<>(peers);
-            Collections.shuffle(partitionPeers, faultRandom);
-            for (RaftPeerId peer : partitionPeers) {
-              if (!peer.equals(leader) && (mode == 1 || blocked.isEmpty())) {
-                blocked.add(peer);
-                BlockRequestHandlingInjection.getInstance().blockRequestor(peer.toString());
-                BlockRequestHandlingInjection.getInstance().blockReplier(peer.toString());
-              }
+    }
+
+    private void stopWorkers() throws Exception {
+      Cleanup.close(() -> {
+        history.putMetadata("workloadSuccessfulReads", successfulReads.toString());
+        history.putMetadata("workloadAcceptedCas", acceptedCas.toString());
+        history.putMetadata("workloadRejectedCas", rejectedCas.toString());
+      }, faults::clear, () -> BlockRequestHandlingInjection.getInstance().unblockAll(), () -> {
+        for (Cycle cycle : cycles) {
+          cycle.phase.start.countDown();
+          cycle.phase.healed.countDown();
+        }
+      }, executor::shutdownNow, () -> Cleanup.close(workers.toArray(new AutoCloseable[0])),
+          () -> assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS), "Workload workers did not stop"));
+    }
+
+    private void requireProgress(String value) throws Exception {
+      JavaUtils.attempt(() -> {
+        try (RaftClient recovery = client(cluster)) {
+          send(history, 101, recovery, Request.put("recovery", value), null)
+              .get(5, TimeUnit.SECONDS);
+        }
+      }, 20, HUNDRED_MILLIS, "write after recovery", LOG);
+      for (RaftPeerId peer : peers) {
+        JavaUtils.attempt(() -> {
+          try (RaftClient reader = client(cluster)) {
+            for (int key = 0; key < keyCount; key++) {
+              send(history, 102, reader, Request.get("key" + key), peer).get(5, TimeUnit.SECONDS);
             }
-            history.fault(mode == 1? "lose-quorum" : "isolate", blocked.toString());
+          }
+        }, 20, HUNDRED_MILLIS, "read after recovery through " + peer, LOG);
+      }
+    }
+
+    private final class Worker implements AutoCloseable {
+      private final int id;
+      private final Random random;
+      private final Map<String, Long> versions = new HashMap<>();
+      private volatile RaftClient current;
+
+      private Worker(int id, long workerSeed) {
+        this.id = id;
+        random = new Random(workerSeed);
+        current = client(cluster);
+      }
+
+      private void execute() throws Exception {
+        try (Worker ignored = this) {
+          for (Cycle cycle : cycles) {
+            runPhase(cycle);
           }
         }
+      }
+
+      private void runPhase(Cycle cycle) throws Exception {
+        final Phase phase = cycle.phase;
+        phase.start.await();
+        try {
+          final int phaseOperations = operations / cycles.size() + (cycle.index < operations % cycles.size()? 1 : 0);
+          for (int n = 0; n < phaseOperations; n++) {
+            final Request input = newRequest(n, cycle.index);
+            final RegisterCommand command = input.getCommand();
+            final CompletableFuture<Reply> request = send(history, id, current, input,
+                command == RegisterCommand.GET? peers.get(random.nextInt(peers.size())) : null);
+            if (command != RegisterCommand.GET) {
+              request.whenComplete((reply, failure) -> {
+                if (failure != null) {
+                  phase.failedWrite.countDown();
+                }
+              });
+            }
+            if (n == 0) {
+              phase.issued.countDown();
+            }
+            try {
+              final Reply reply = request.get(6, TimeUnit.SECONDS);
+              versions.put(input.getKey(), reply.getVersion());
+              if (command == RegisterCommand.GET) {
+                successfulReads.incrementAndGet();
+              } else if (command == RegisterCommand.CAS) {
+                (reply.isSuccess()? acceptedCas : rejectedCas).incrementAndGet();
+              }
+            } catch (ExecutionException | TimeoutException e) {
+              request.cancel(false);
+              current.close();
+              // Keep at most one unresolved call per worker during an outage.
+              phase.healed.await();
+              current = client(cluster);
+            }
+          }
+        } finally {
+          phase.done.countDown();
+        }
+      }
+
+      private Request newRequest(int n, int phaseIndex) {
+        // Spread the first write across keys; the required CAS operations contend on key0.
+        final int keyIndex = n == 0? (int)Math.floorMod(seed + id + phaseIndex, (long)keyCount)
+            : n < 4? 0 : random.nextInt(keyCount);
+        final String key = "key" + keyIndex;
+        final String value = "worker" + id + "-cycle" + phaseIndex + "-op" + n;
+        // Begin with put/get/CAS/stale CAS before random traffic to require each result kind.
+        final RegisterCommand command = n == 0? RegisterCommand.PUT : n == 1? RegisterCommand.GET
+            : n < 4? RegisterCommand.CAS : WORKER_COMMANDS[random.nextInt(WORKER_COMMANDS.length)];
+        switch (command) {
+        case GET:
+          return Request.get(key);
+        case PUT:
+          return Request.put(key, value);
+        case CAS:
+          return Request.cas(key, value, n == 3? 0 : versions.getOrDefault(key, 0L));
+        default:
+          throw new IllegalArgumentException("Unsupported register command: " + command);
+        }
+      }
+
+      @Override
+      public void close() throws IOException {
+        current.close();
+      }
+    }
+
+    private final class Cycle {
+      private final int index;
+      private final FaultScenario scenario;
+      private final Phase phase = new Phase(workerCount);
+      private final List<RaftPeerId> blocked = new ArrayList<>();
+      private RaftPeerId stopped;
+      private long snapshotIndex = -1;
+
+      private Cycle(int index, FaultScenario scenario) {
+        this.index = index;
+        this.scenario = scenario;
+      }
+
+      private void execute() throws Exception {
+        final int before = faults.getInjectedCount();
+        injectFault();
         phase.start.countDown();
         assertTrue(phase.issued.await(10, TimeUnit.SECONDS), "Workers did not issue phase requests");
-        if (campaign) {
-          if (mode == 1) {
-            assertTrue(phase.failedWrite.await(10, TimeUnit.SECONDS), "No uncertain write during quorum loss");
-          }
-          if (mode == 0) {
-            JavaUtils.attempt(() -> assertTrue(faults.getInjectedCount() > before
-                || phase.failedWrite.getCount() == 0), 100, HUNDRED_MILLIS, "write during isolation", LOG);
-          }
-          BlockRequestHandlingInjection.getInstance().unblockAll();
-          history.fault("heal", blocked.toString());
-          if (stopped != null) {
-            final RaftPeerId previousLeader = stopped;
-            JavaUtils.attempt(() -> {
-              assertTrue(cluster.getLeader() != null && cluster.getLeader().getInfo().isLeaderReady()
-                  && !previousLeader.equals(cluster.getLeader().getId()), "No replacement leader yet");
-            }, 100, HUNDRED_MILLIS, "replacement leader during register campaign", LOG);
-            history.fault("leader-elected", cluster.getLeader().getId().toString());
-            history.fault("restart", stopped.toString());
-            cluster.restartServer(stopped, false);
-            assertTrue(cluster.getDivision(stopped).getStateMachine().getLatestSnapshot() != null);
-            assertTrue(cluster.getDivision(stopped).getStateMachine().getLatestSnapshot().getIndex()
-                >= stoppedSnapshotIndex, "Restart did not load the required register snapshot");
-          }
-        }
-        if (campaign) {
-          // RPCs can still fail while peers learn the replacement leader after connectivity is restored.
-          // Establish readiness before releasing workers, rather than creating many ambiguous calls.
-          requireProgress(cluster, history, peers, keys, "cycle" + cycle + "-healed");
+        awaitFaultProgress(before);
+        recover();
+        if (scenario != FaultScenario.NONE) {
+          // Establish readiness before releasing workers, bounding ambiguous calls after healing.
+          requireProgress("cycle" + index + "-healed");
         }
         phase.healed.countDown();
-        if (campaign) {
+        if (scenario != FaultScenario.NONE) {
           JavaUtils.attempt(() -> assertTrue(faults.getInjectedCount() > before),
               100, HUNDRED_MILLIS, "RPC fault actually injected", LOG);
         }
         assertTrue(phase.done.await(40, TimeUnit.SECONDS), "Workers did not finish after healing");
-        requireProgress(cluster, history, peers, keys, "cycle" + cycle + "-complete");
+        requireProgress("cycle" + index + "-complete");
       }
-      for (Future<?> task : tasks) {
-        task.get(10, TimeUnit.SECONDS);
-      }
-      assertTrue(successfulReads.get() > 0, "Concurrent workers completed no reads");
-      assertTrue(acceptedCas.get() > 0, "Concurrent workers completed no accepted CAS");
-      assertTrue(rejectedCas.get() > 0, "Concurrent workers completed no rejected CAS");
-    } finally {
-      history.putMetadata("workloadSuccessfulReads", successfulReads.toString());
-      history.putMetadata("workloadAcceptedCas", acceptedCas.toString());
-      history.putMetadata("workloadRejectedCas", rejectedCas.toString());
-      faults.clear();
-      BlockRequestHandlingInjection.getInstance().unblockAll();
-      phases.forEach(phase -> {
-        phase.start.countDown();
-        phase.healed.countDown();
-      });
-      executor.shutdownNow();
-      for (RaftClient initial : initialClients) {
-        initial.close();
-      }
-      assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS), "Workload workers did not stop");
-    }
-  }
-  private void requireProgress(MiniRaftCluster cluster, ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history, List<RaftPeerId> peers,
-      int keys, String value) throws Exception {
-    JavaUtils.attempt(() -> {
-      try (RaftClient recovery = client(cluster)) {
-        send(history, 101, recovery, RegisterStateMachine.Request.put("recovery", value), null)
-            .get(5, TimeUnit.SECONDS);
-      }
-    }, 20, HUNDRED_MILLIS, "write after recovery", LOG);
-    for (RaftPeerId peer : peers) {
-      JavaUtils.attempt(() -> {
-        try (RaftClient reader = client(cluster)) {
-          for (int key = 0; key < keys; key++) {
-            send(history, 102, reader, RegisterStateMachine.Request.get("key" + key), peer).get(5, TimeUnit.SECONDS);
-          }
-        }
-      }, 20, HUNDRED_MILLIS, "read after recovery through " + peer, LOG);
-    }
-  }
 
+      private void injectFault() throws Exception {
+        if (scenario == FaultScenario.NONE) {
+          return;
+        }
+        history.fault("cycle-start", "cycle=" + index + ", scenario=" + scenario);
+        final int delayMillis = 50 + faultRandom.nextInt(201);
+        switch (scenario) {
+        case FOLLOWER_ISOLATION:
+          faults.loseNextWriteReply();
+          break;
+        case QUORUM_LOSS:
+          faults.delayNextRequest(delayMillis);
+          break;
+        case SNAPSHOT_RESTART:
+          faults.delayNextReply(delayMillis);
+          break;
+        default:
+          throw new IllegalArgumentException("Unsupported fault scenario: " + scenario);
+        }
+        final RaftPeerId leader = RaftTestUtil.waitForLeader(cluster).getId();
+        if (scenario == FaultScenario.SNAPSHOT_RESTART) {
+          snapshotIndex = cluster.getDivision(leader).getStateMachine().takeSnapshot();
+          history.fault("snapshot", leader + ", index=" + snapshotIndex);
+          history.fault("stop", leader.toString());
+          cluster.killServer(leader);
+          stopped = leader;
+        } else {
+          final List<RaftPeerId> partitionPeers = new ArrayList<>(peers);
+          Collections.shuffle(partitionPeers, faultRandom);
+          for (RaftPeerId peer : partitionPeers) {
+            if (!peer.equals(leader) && (scenario == FaultScenario.QUORUM_LOSS || blocked.isEmpty())) {
+              blocked.add(peer);
+              BlockRequestHandlingInjection.getInstance().blockRequestor(peer.toString());
+              BlockRequestHandlingInjection.getInstance().blockReplier(peer.toString());
+            }
+          }
+          history.fault(scenario == FaultScenario.QUORUM_LOSS? "lose-quorum" : "isolate", blocked.toString());
+        }
+      }
+
+      private void awaitFaultProgress(int before) throws Exception {
+        if (scenario == FaultScenario.QUORUM_LOSS) {
+          assertTrue(phase.failedWrite.await(10, TimeUnit.SECONDS), "No uncertain write during quorum loss");
+        } else if (scenario == FaultScenario.FOLLOWER_ISOLATION) {
+          JavaUtils.attempt(() -> assertTrue(faults.getInjectedCount() > before || phase.failedWrite.getCount() == 0),
+              100, HUNDRED_MILLIS, "write during isolation", LOG);
+        }
+      }
+
+      private void recover() throws Exception {
+        if (scenario == FaultScenario.NONE) {
+          return;
+        }
+        BlockRequestHandlingInjection.getInstance().unblockAll();
+        history.fault("heal", blocked.toString());
+        if (stopped != null) {
+          final RaftPeerId previousLeader = stopped;
+          JavaUtils.attempt(() -> assertTrue(cluster.getLeader() != null
+              && cluster.getLeader().getInfo().isLeaderReady() && !previousLeader.equals(cluster.getLeader().getId())),
+              100, HUNDRED_MILLIS, "replacement leader during register campaign", LOG);
+          history.fault("leader-elected", cluster.getLeader().getId().toString());
+          history.fault("restart", stopped.toString());
+          cluster.restartServer(stopped, false);
+          assertTrue(cluster.getDivision(stopped).getStateMachine().getLatestSnapshot() != null);
+          assertTrue(cluster.getDivision(stopped).getStateMachine().getLatestSnapshot().getIndex() >= snapshotIndex,
+              "Restart did not load the required register snapshot");
+        }
+      }
+    }
+  }
 }

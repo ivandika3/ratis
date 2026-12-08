@@ -1039,6 +1039,10 @@
         <!-- Surefire and the Python execution check share this selection. -->
         <test>
           org.apache.ratis.robustness.TestClientHistory,
+          org.apache.ratis.robustness.TestCleanup,
+          org.apache.ratis.robustness.counter.TestCounterHistoryAdapter,
+          org.apache.ratis.robustness.counter.TestServerArguments,
+          org.apache.ratis.robustness.register.TestRegisterHistoryAdapter,
           org.apache.ratis.robustness.TestLinearizabilityTestRun,
           org.apache.ratis.examples.register.TestRegisterStateMachine,
           org.apache.ratis.examples.register.TestRegisterSnapshots,

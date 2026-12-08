@@ -28,6 +28,7 @@ import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.protocol.RaftClientReply;
 import org.apache.ratis.retry.RetryPolicies;
 import org.apache.ratis.robustness.ClientHistory;
+import org.apache.ratis.robustness.Cleanup;
 import org.apache.ratis.robustness.counter.CounterHistoryAdapter.Operation;
 import org.apache.ratis.examples.counter.CounterCommand;
 import org.apache.ratis.examples.counter.server.CounterStateMachine;
@@ -226,7 +227,7 @@ public class TestCounterWithGrpc extends BaseTest {
     }
 
     private void execute() throws Exception {
-      try {
+      try (AutoCloseable ignored = this::stopWorkers) {
         warmUp();
         final int writesBeforeFault = history.countSuccessful("increment");
         startWorkers();
@@ -248,8 +249,6 @@ public class TestCounterWithGrpc extends BaseTest {
           task.get(40, TimeUnit.SECONDS);
         }
         verifyRecovery();
-      } finally {
-        stopWorkers();
       }
     }
 
@@ -278,6 +277,7 @@ public class TestCounterWithGrpc extends BaseTest {
     private void runWorker(int worker, RaftClient initial) throws Exception {
       RaftClient current = initial;
       final Random random = new Random(seed + worker);
+      Throwable failure = null;
       try {
         start.await();
         for (int n = 0; n < operationsPerWorker; n++) {
@@ -301,8 +301,11 @@ public class TestCounterWithGrpc extends BaseTest {
             current = client(cluster);
           }
         }
+      } catch (Exception | Error error) {
+        failure = error;
+        throw error;
       } finally {
-        current.close();
+        Cleanup.close(failure, current);
       }
     }
 
@@ -429,13 +432,9 @@ public class TestCounterWithGrpc extends BaseTest {
     }
 
     private void stopWorkers() throws Exception {
-      start.countDown();
-      BlockRequestHandlingInjection.getInstance().unblockAll();
-      executor.shutdownNow();
-      for (RaftClient client : clients) {
-        client.close();
-      }
-      assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS), "Workload threads did not stop");
+      Cleanup.close(start::countDown, () -> BlockRequestHandlingInjection.getInstance().unblockAll(),
+          executor::shutdownNow, () -> Cleanup.close(clients.toArray(new AutoCloseable[0])),
+          () -> assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS), "Workload threads did not stop"));
     }
 
     private void readPeers(RaftPeerId excluded) throws Exception {

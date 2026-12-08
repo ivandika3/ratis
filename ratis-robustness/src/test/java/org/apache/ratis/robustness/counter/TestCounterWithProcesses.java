@@ -25,6 +25,7 @@ import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.robustness.ClientHistory;
+import org.apache.ratis.robustness.Cleanup;
 import org.apache.ratis.robustness.LinearizabilityTestRun;
 import org.apache.ratis.robustness.counter.CounterHistoryAdapter.Operation;
 import org.apache.ratis.server.RaftServerConfigKeys.Read.ReadIndex.Type;
@@ -167,12 +168,18 @@ public class TestCounterWithProcesses extends BaseTest {
     final CountDownLatch disrupted = new CountDownLatch(1);
     final List<Future<?>> tasks = new ArrayList<>();
     final List<RaftPeer> peers = new ArrayList<>(cluster.group.getPeers());
-    try {
+    try (AutoCloseable ignored = () -> Cleanup.close(disrupted::countDown, () -> {
+      if (pause) {
+        cluster.signal(leader, "-CONT");
+      }
+    }, workers::shutdownNow,
+        () -> assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS), "Workload threads did not stop"))) {
       for (int worker = 0; worker < 3; worker++) {
         final int id = worker;
         tasks.add(workers.submit(() -> {
           RaftClient client = cluster.client(leader);
           final Random random = new Random(seed + id);
+          Throwable failure = null;
           try {
             for (int n = 0; n < count; n++) {
               final boolean write = n % 2 == 0;
@@ -193,8 +200,11 @@ public class TestCounterWithProcesses extends BaseTest {
                 client = cluster.client(null);
               }
             }
+          } catch (Exception | Error error) {
+            failure = error;
+            throw error;
           } finally {
-            client.close();
+            Cleanup.close(failure, client);
           }
           return null;
         }));
@@ -246,16 +256,6 @@ public class TestCounterWithProcesses extends BaseTest {
       }
       writeUntilReady(cluster, history, next);
       finalReads(cluster, history);
-    } finally {
-      disrupted.countDown();
-      try {
-        if (pause) {
-          cluster.signal(leader, "-CONT");
-        }
-      } finally {
-        workers.shutdownNow();
-        assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS), "Workload threads did not stop");
-      }
     }
   }
 }

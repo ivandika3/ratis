@@ -63,7 +63,7 @@ Counter workloads use the example `org.apache.ratis.examples.counter.server.Coun
 
 The 48-case counter mini-cluster suite runs concurrent increments and leader/follower reads across all combinations of `COMMIT_INDEX`, `APPLIED_INDEX`, `REPLIED_INDEX`, and enabled/disabled leader leases. Fault cases cover leader and follower isolation, quorum loss, leader stop/restart, local snapshot recovery, remote snapshot installation after log purge, and membership growth from three to five voters. It requires successful reads and writes while a quorum survives and after recovery. Quorum-loss tests instead require an uncertain/failed write before restoring communication. Mini-cluster `killServer()` is a graceful close.
 
-The 18-case process suite uses the example counter and covers all three read-index types and both lease settings. Crash cases independently select log-only or snapshot recovery. It uses three child JVMs with independent durable storage and keeps the recorder in the parent. It terminates a leader forcibly, recovers it, then terminates and recovers all servers. It covers log recovery and snapshot recovery, verifying the loaded snapshot index in each recovered child. On Linux/macOS it also suspends a leader with `SIGSTOP`, commits a write on a replacement leader, and reads the resumed former leader with leases enabled and disabled. Cleanup always terminates the child JVMs. The Java sources remain compatible with the project's Java 8 baseline.
+The 18-case process suite uses the example counter and covers all three read-index types and both lease settings. Crash cases independently select log-only or snapshot recovery. It uses three child JVMs with independent durable storage and keeps the recorder in the parent. It terminates a leader forcibly, recovers it, then terminates and recovers all servers. It covers log recovery and snapshot recovery, verifying the loaded snapshot index in each recovered child. On Linux/macOS it also suspends a leader with `SIGSTOP`, commits a write on a replacement leader, and reads the resumed former leader with leases enabled and disabled. Cleanup always terminates the child JVMs. Parent and child share [`ServerArguments`](src/test/java/org/apache/ratis/robustness/counter/ServerArguments.java) for startup argument encoding and validation. The Java sources remain compatible with the project's Java 8 baseline.
 
 The counter is initially zero: `increment` returns the new value and `query` returns the current value. The register example has independent keys, each initially value `""`, version `0`:
 
@@ -85,6 +85,8 @@ Ratis application messages are opaque, so other application contracts need their
 
 Workloads call `execute(...)` with their cluster setup, operations and traffic assertions. An optional cleanup action runs on both success and failure, before saving the history. A workload or cleanup failure is recorded as `harnessFailure`, and the original failure is rethrown; cleanup and saving failures are attached as suppressed exceptions when another failure already exists. Such runs skip checking and retain their history for offline replay. After successful execution and cleanup, saving must succeed and the checker must return `VALID`. Cluster recovery, fault schedules and traffic requirements remain in each workload.
 
+Worker resources use try-with-resources and [`Cleanup.close(...)`](src/test/java/org/apache/ratis/robustness/Cleanup.java) so all cleanup actions are attempted and an earlier workload failure is preserved. Cleanup still releases fault blocks and waiting workers, stops executors, closes clients and waits for termination when another cleanup action fails.
+
 Each run has its own directory with source revision, seed, client identities, call IDs when available, requested/actual peers, read configuration and fault events. The checker saves:
 
 - `history.json`: original observations, also the input for replay.
@@ -105,6 +107,8 @@ target/robustness/linearizability-checker \
 ```
 
 Exit codes are `0` valid, `1` invalid, `2` inconclusive, and `3` malformed input/tool/report error. Open the generated `history.html` in a browser. Partial linearizations are diagnostic paths, not a promised smallest counterexample. Java validates the structured result and its agreement with the exit code before accepting it.
+
+The Go command replaces earlier generated reports when an output directory is reused, including when input or arguments are invalid. It preserves the saved input and unrelated files, so `history.json` can be replayed into its existing directory. If the input uses a generated report filename, the command saves it as `history.json` before replacing reports. If that save fails, it reports the error on stdout without changing the other report files. Java also clears earlier reports before launching the subprocess in case it fails before reaching Go's report preparation.
 
 ## History contract
 
@@ -196,7 +200,7 @@ Leave `Partition` unset unless operations can be checked independently. The regi
 
 Add Go tests with histories that must pass and histories that must fail, including incorrect replies, illegal state changes, uncertain writes and rejected conditional operations where applicable. Test malformed JSON and invalid initial states as input errors. Use [`register_test.go`](src/test/go/register_test.go) for history examples and [`framework_test.go`](src/test/go/framework_test.go) for complete checker/report tests.
 
-Add Java tests for request encoding, reply decoding and malformed replies, following [`TestClientHistory`](src/test/java/org/apache/ratis/robustness/TestClientHistory.java). Include a history produced by the Java adapter and checked by the Go executable, following [`TestLinearizabilityChecker`](src/test/java/org/apache/ratis/robustness/TestLinearizabilityChecker.java), so differences between the two languages cannot go unnoticed.
+Add Java tests for request encoding, reply decoding and malformed replies alongside the adapter, following [`TestCounterHistoryAdapter`](src/test/java/org/apache/ratis/robustness/counter/TestCounterHistoryAdapter.java) or [`TestRegisterHistoryAdapter`](src/test/java/org/apache/ratis/robustness/register/TestRegisterHistoryAdapter.java). Shared recorder behavior belongs in [`TestClientHistory`](src/test/java/org/apache/ratis/robustness/TestClientHistory.java). Include a history produced by the Java adapter and checked by the Go executable, following [`TestLinearizabilityChecker`](src/test/java/org/apache/ratis/robustness/TestLinearizabilityChecker.java), so differences between the two languages cannot go unnoticed.
 
 ### 5. Add a concurrent Java workload
 

@@ -17,12 +17,10 @@
  */
 package org.apache.ratis.robustness;
 
-import org.apache.ratis.examples.register.RegisterStateMachine;
 import org.apache.ratis.protocol.ClientId;
 import org.apache.ratis.protocol.Message;
 import org.apache.ratis.robustness.counter.CounterHistoryAdapter;
 import org.apache.ratis.robustness.counter.CounterHistoryAdapter.Operation;
-import org.apache.ratis.robustness.register.RegisterHistoryAdapter;
 import org.apache.ratis.thirdparty.com.google.gson.JsonArray;
 import org.apache.ratis.thirdparty.com.google.gson.JsonElement;
 import org.apache.ratis.thirdparty.com.google.gson.JsonObject;
@@ -69,16 +67,6 @@ public class TestClientHistory {
     return new String(Files.readAllBytes(directory.resolve("history.json")), StandardCharsets.UTF_8);
   }
 
-  @Test
-  public void testCounterAdapterValidatesBinaryReplies() {
-    final CounterHistoryAdapter adapter = CounterHistoryAdapter.INSTANCE;
-    assertEquals(Long.valueOf(0), adapter.decodeReply(reply(0).getMessage()));
-    assertEquals(Long.valueOf(Integer.MAX_VALUE), adapter.decodeReply(reply(Integer.MAX_VALUE).getMessage()));
-    assertThrows(IllegalArgumentException.class, () -> adapter.decodeReply(reply(-1).getMessage()));
-    assertThrows(IllegalArgumentException.class, () -> adapter.decodeReply(Message.EMPTY));
-    assertThrows(IllegalArgumentException.class, () -> adapter.decodeReply(Message.valueOf("123")));
-    assertThrows(IllegalArgumentException.class, () -> adapter.decodeReply(Message.valueOf("12345")));
-  }
 
   @Test
   public void testRecordsCompletionBeforeDependentInvocation() throws Exception {
@@ -162,38 +150,7 @@ public class TestClientHistory {
     assertTrue(json.contains("\"index\":1,\"action\":\"isolate\""), json);
     assertTrue(json.contains("\"call\":2,\"return\":3"), json);
   }
-  @Test
-  public void testRegisterAdapterProjectsTypedCommands() {
-    final RegisterStateMachine.Request[] requests = {
-        RegisterStateMachine.Request.get("x"), RegisterStateMachine.Request.put("x", "A"),
-        RegisterStateMachine.Request.cas("x", "B", 0)
-    };
-    final String[] functions = {"get", "put", "cas"};
-    final String[] inputs = {"{\"key\":\"x\"}", "{\"key\":\"x\",\"value\":\"A\"}",
-        "{\"key\":\"x\",\"value\":\"B\",\"version\":0}"};
-    for (int i = 0; i < requests.length; i++) {
-      assertEquals(functions[i], RegisterHistoryAdapter.INSTANCE.getFunction(requests[i]));
-      assertEquals(JsonParser.parseString(inputs[i]), RegisterHistoryAdapter.INSTANCE.encodeInput(requests[i]));
-    }
-  }
 
-  @Test
-  public void testRegisterHistoryPreservesFullResponsesAndElapsedTimes() throws Exception {
-    final ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history =
-        new ClientHistory<>(RegisterHistoryAdapter.INSTANCE);
-    final RegisterStateMachine.Reply result = history.record(0, "client",
-        RegisterStateMachine.Request.cas("x", "B", 0), "s0",
-        () -> CompletableFuture.completedFuture(reply("{\"value\":\"A\",\"version\":1,\"success\":false}"))).join();
-    assertTrue(!result.isSuccess());
-    history.fault("heal", "s0");
-    final String json = save(history);
-    assertTrue(json.contains("\"model\":\"register\""), json);
-    assertTrue(json.contains("\"input\":{\"key\":\"x\",\"value\":\"B\",\"version\":0}"), json);
-    assertTrue(json.contains("\"output\":{\"value\":\"A\",\"version\":1,\"success\":false}"), json);
-    assertTrue(json.contains("\"callNanos\":"), json);
-    assertTrue(json.contains("\"returnNanos\":"), json);
-    assertTrue(json.contains("\"elapsedNanos\":"), json);
-  }
 
   @Test
   public void testUniformHistoryFormat() throws Exception {
