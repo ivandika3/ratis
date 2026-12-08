@@ -31,7 +31,7 @@ import org.apache.ratis.robustness.ClientHistory;
 import org.apache.ratis.robustness.counter.CounterHistoryAdapter.Operation;
 import org.apache.ratis.examples.counter.CounterCommand;
 import org.apache.ratis.examples.counter.server.CounterStateMachine;
-import org.apache.ratis.robustness.LinearizabilityChecker;
+import org.apache.ratis.robustness.RobustnessRun;
 import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.RaftServerConfigKeys.Read.ReadIndex.Type;
@@ -47,11 +47,9 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -164,49 +162,32 @@ public class TestCounterWithGrpc extends BaseTest {
     return properties;
   }
 
-  private static ClientHistory<Operation, Long> createHistory(FaultScenario scenario, Type readIndexType,
-      boolean leaderLeaseEnabled, long seed, int operationsPerWorker) {
-    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
-    history.putMetadata("seed", Long.toString(seed));
+  private void runScenario(FaultScenario scenario, Type readIndexType, boolean leaderLeaseEnabled) throws Exception {
+    final long seed = Long.getLong("ratis.robustness.seed", 1);
+    final int operationsPerWorker = Integer.getInteger("ratis.robustness.operations", 30);
+    assertTrue(operationsPerWorker >= 10 && operationsPerWorker <= 1000,
+        "operations per worker must be between 10 and 1000");
+    final RobustnessRun<Operation, Long> run = RobustnessRun.create(CounterHistoryAdapter.INSTANCE,
+        scenario + "-" + readIndexType + "-lease" + leaderLeaseEnabled, seed);
+    final Path report = run.getReportDirectory();
+    final ClientHistory<Operation, Long> history = run.getHistory();
     history.putMetadata("scenario", scenario.toString());
     history.putMetadata("readIndex", readIndexType.toString());
     history.putMetadata("leaderLease", Boolean.toString(leaderLeaseEnabled));
     history.putMetadata("operationsPerWorker", Integer.toString(operationsPerWorker));
     history.putMetadata("workers", Integer.toString(WORKER_COUNT));
     history.putMetadata("retryPolicy", "4 attempts, 100ms sleep, 1s request timeout");
-    history.putMetadata("revision", System.getProperty("ratis.robustness.revision", "unknown"));
-    history.putMetadata("workingTreeDirty", System.getProperty("ratis.robustness.dirty", "unknown"));
-    history.putMetadata("javaVersion", System.getProperty("java.version"));
-    return history;
-  }
-
-  private void runScenario(FaultScenario scenario, Type readIndexType, boolean leaderLeaseEnabled) throws Exception {
-    final LinearizabilityChecker checker = LinearizabilityChecker.fromSystemProperties();
-    final long seed = Long.getLong("ratis.robustness.seed", 1);
-    final int operationsPerWorker = Integer.getInteger("ratis.robustness.operations", 30);
-    assertTrue(operationsPerWorker >= 10 && operationsPerWorker <= 1000,
-        "operations per worker must be between 10 and 1000");
-    final Path report = Paths.get(System.getProperty("ratis.robustness.reports", "target/robustness/histories"))
-        .resolve(scenario + "-" + readIndexType + "-lease" + leaderLeaseEnabled + "-seed" + seed
-            + "-" + UUID.randomUUID());
-    final ClientHistory<Operation, Long> history = createHistory(
-        scenario, readIndexType, leaderLeaseEnabled, seed, operationsPerWorker);
     final RaftProperties properties = createProperties(readIndexType, leaderLeaseEnabled);
-    LOG.info("Robustness seed={}, scenario={}, report={}", seed, scenario, report.toAbsolutePath());
-    try (MiniRaftClusterWithGrpc cluster = MiniRaftClusterWithGrpc.FACTORY.newCluster(3, properties)) {
-      history.putMetadata("group", cluster.getGroup().toString());
-      cluster.start();
-      new TestRun(cluster, scenario, operationsPerWorker, seed, history).execute();
-    } catch (Throwable failure) {
-      history.putMetadata("harnessFailure", failure.toString());
-      throw failure;
-    } finally {
-      BlockRequestHandlingInjection.getInstance().unblockAll();
-      history.write(report);
-    }
-    assertTrue(history.countSuccessful("increment") > 3, "Insufficient successful write coverage; " + report);
-    assertTrue(history.countSuccessful("query") > 3, "Insufficient successful read coverage; " + report);
-    assertEquals(LinearizabilityChecker.Verdict.VALID, checker.check(report), "See robustness report " + report);
+    LOG.info("Robustness seed={}, scenario={}, report={}", seed, scenario, report);
+    run.execute(() -> {
+      try (MiniRaftClusterWithGrpc cluster = MiniRaftClusterWithGrpc.FACTORY.newCluster(3, properties)) {
+        history.putMetadata("group", cluster.getGroup().toString());
+        cluster.start();
+        new TestRun(cluster, scenario, operationsPerWorker, seed, history).execute();
+      }
+      assertTrue(history.countSuccessful("increment") > 3, "Insufficient successful write coverage; " + report);
+      assertTrue(history.countSuccessful("query") > 3, "Insufficient successful read coverage; " + report);
+    }, () -> BlockRequestHandlingInjection.getInstance().unblockAll());
   }
 
   /** State belonging to one invocation, shared by the workload and fault-handling steps. */

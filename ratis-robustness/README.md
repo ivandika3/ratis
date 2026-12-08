@@ -26,7 +26,7 @@ The robustness suite records concurrent public `RaftClient` calls and checks the
 - `src/test/go`: independently runnable Porcupine checker, sequential models and replay tests.
 - `src/test/python`: required-execution result guard and its tests.
 
-Shared Java helpers and their tests live in `org.apache.ratis.robustness`. Application adapters and workloads live in its `counter` and `register` packages. The counter package also contains the process-cluster helpers, which currently run the counter application.
+Shared Java helpers and their tests live in `org.apache.ratis.robustness`. `RobustnessRun` owns common run setup, history saving and checker invocation. Application adapters and workloads live in its `counter` and `register` packages. The counter package also contains the process-cluster helpers, which currently run the counter application.
 
 The counter and versioned register applications, including their focused semantics and recovery tests, live in `ratis-examples`. This module depends on those examples and existing common/server/gRPC test jars. No other module depends on the robustness harness.
 
@@ -80,6 +80,10 @@ Six bounded register campaigns combine repeated follower isolation, quorum loss,
 Ratis application messages are opaque, so other application contracts need their own model and workload. This suite checks observed finite executions, not every possible execution or every possible user state machine. It does not assert availability during loss of quorum, simulate disk corruption, or implement etcd's application-specific transaction/watch API checks.
 
 ## Reports and offline replay
+
+[`RobustnessRun<I, O>`](src/test/java/org/apache/ratis/robustness/RobustnessRun.java) groups one workload's history and report directory. `create(adapter, name, seed)` chooses a unique directory under `ratis.robustness.reports`, checks that the checker executable is available, and records the seed, source revision, working-tree state and Java version. Workloads add application-specific metadata through `getHistory()` and can use `getReportDirectory()` for their own retained files. The constructor also accepts an explicit directory and checker for focused runs.
+
+Workloads call `execute(...)` with their cluster setup, operations and traffic assertions. An optional cleanup action runs on both success and failure, before saving the history. A workload or cleanup failure is recorded as `harnessFailure`, and the original failure is rethrown; cleanup and saving failures are attached as suppressed exceptions when another failure already exists. Such runs skip checking and retain their history for offline replay. After successful execution and cleanup, saving must succeed and the checker must return `VALID`. Cluster recovery, fault schedules and traffic requirements remain in each workload.
 
 Each run has its own directory with source revision, seed, client identities, call IDs when available, requested/actual peers, read configuration and fault events. The checker saves:
 
@@ -196,9 +200,9 @@ Add Java tests for request encoding, reply decoding and malformed replies, follo
 
 ### 5. Add a concurrent Java workload
 
-Create a test under `src/test/java` in the application's package alongside its history adapter, following [`TestCounterWithGrpc`](src/test/java/org/apache/ratis/robustness/counter/TestCounterWithGrpc.java) or [`TestRegisterWithGrpc`](src/test/java/org/apache/ratis/robustness/register/TestRegisterWithGrpc.java). Start a cluster with the application's state machine and create one `ClientHistory` with the new adapter. Pass each public client call as the supplier to `history.record(...)`, so invocation is recorded before the call starts, and use the returned future to observe completion.
+Create a test under `src/test/java` in the application's package alongside its history adapter, following [`TestCounterWithGrpc`](src/test/java/org/apache/ratis/robustness/counter/TestCounterWithGrpc.java) or [`TestRegisterWithGrpc`](src/test/java/org/apache/ratis/robustness/register/TestRegisterWithGrpc.java). Create a `RobustnessRun` with the new adapter and obtain its `ClientHistory` through `getHistory()`. Inside `execute(...)`, start a cluster with the application's state machine. Pass each public client call as the supplier to `history.record(...)`, so invocation is recorded before the call starts, and use the returned future to observe completion.
 
-Record reads and writes across all workers in that history. Preserve uncertain calls and keep internal RPC retries within one recorded operation. Save the history with `history.write(report)` in a `finally` block, record test failures as `harnessFailure` metadata, and require `LinearizabilityChecker.fromSystemProperties().check(report)` to return `VALID`. Assert that meaningful reads and writes succeeded; a valid history alone does not prove the intended workload ran.
+Record reads and writes across all workers in that history. Preserve uncertain calls and keep internal RPC retries within one recorded operation. Close cluster resources inside `execute(...)`, and supply any additional fault cleanup as its second action. Assert that meaningful reads and writes succeeded inside the workload action; a valid history alone does not prove the intended workload ran. `RobustnessRun` saves the history, records failures and requires a valid checker result, so each new workload uses the same failure handling.
 
 Start with concurrent operations without injected faults, then add relevant faults and recovery checks. Cover `COMMIT_INDEX`, `APPLIED_INDEX` and `REPLIED_INDEX`, with leader leases enabled and disabled, when testing linearizable reads. Follow the existing tests for seed and report-directory properties, recording faults, and cleanup.
 

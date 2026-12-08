@@ -25,7 +25,7 @@ import org.apache.ratis.proto.RaftProtos.RaftPeerRole;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.robustness.ClientHistory;
-import org.apache.ratis.robustness.LinearizabilityChecker;
+import org.apache.ratis.robustness.RobustnessRun;
 import org.apache.ratis.robustness.counter.CounterHistoryAdapter.Operation;
 import org.apache.ratis.server.RaftServerConfigKeys.Read.ReadIndex.Type;
 import org.apache.ratis.util.JavaUtils;
@@ -38,13 +38,11 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Random;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -55,7 +53,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Stream;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -93,63 +90,55 @@ public class TestCounterWithProcesses extends BaseTest {
   }
 
   private void run(boolean pause, Type type, boolean lease, boolean snapshot) throws Exception {
-    final LinearizabilityChecker checker = LinearizabilityChecker.fromSystemProperties();
     final long seed = Long.getLong("ratis.robustness.seed", 1);
     final int count = Integer.getInteger("ratis.robustness.operations", 30);
     assertTrue(count >= 10 && count <= 1000, "operations per worker must be between 10 and 1000");
-    final Path report = Paths.get(System.getProperty("ratis.robustness.reports", "target/robustness/histories"))
-        .resolve("PROCESS-" + (pause? "PAUSE" : "CRASH") + "-" + type + "-snapshot" + snapshot
-            + "-lease" + lease + "-seed" + seed + "-" + UUID.randomUUID());
-    final ClientHistory<Operation, Long> history = new ClientHistory<>(CounterHistoryAdapter.INSTANCE);
-    history.putMetadata("seed", Long.toString(seed));
+    final RobustnessRun<Operation, Long> run = RobustnessRun.create(CounterHistoryAdapter.INSTANCE,
+        "PROCESS-" + (pause? "PAUSE" : "CRASH") + "-" + type + "-snapshot" + snapshot + "-lease" + lease, seed);
+    final Path report = run.getReportDirectory();
+    final ClientHistory<Operation, Long> history = run.getHistory();
     history.putMetadata("scenario", pause? "process-pause" : "process-crash");
     history.putMetadata("leaderLease", Boolean.toString(lease));
     history.putMetadata("readIndex", type.toString());
     history.putMetadata("snapshot", Boolean.toString(snapshot));
     history.putMetadata("operationsPerWorker", Integer.toString(count));
-    history.putMetadata("revision", System.getProperty("ratis.robustness.revision", "unknown"));
-    history.putMetadata("workingTreeDirty", System.getProperty("ratis.robustness.dirty", "unknown"));
-    try (ProcessCluster cluster = new ProcessCluster(report, lease, type)) {
-      history.putMetadata("group", cluster.group.toString());
-      cluster.start(true);
-      final RaftPeerId leader = writeUntilReady(cluster, history, null);
-      exercise(cluster, history, leader, seed, count, pause);
-      if (!pause) {
-        final Map<RaftPeerId, Long> snapshots = new LinkedHashMap<>();
-        if (snapshot) {
-          try (RaftClient client = cluster.client(null)) {
-            for (RaftPeer peer : cluster.group.getPeers()) {
-              history.fault("snapshot", peer.getId().toString());
-              final org.apache.ratis.protocol.RaftClientReply reply = client.getSnapshotManagementApi(peer.getId())
-                  .create(true, 10000);
-              assertTrue(reply.isSuccess());
-              snapshots.put(peer.getId(), reply.getLogIndex());
+    run.execute(() -> {
+      try (ProcessCluster cluster = new ProcessCluster(report, lease, type)) {
+        history.putMetadata("group", cluster.group.toString());
+        cluster.start(true);
+        final RaftPeerId leader = writeUntilReady(cluster, history, null);
+        exercise(cluster, history, leader, seed, count, pause);
+        if (!pause) {
+          final Map<RaftPeerId, Long> snapshots = new LinkedHashMap<>();
+          if (snapshot) {
+            try (RaftClient client = cluster.client(null)) {
+              for (RaftPeer peer : cluster.group.getPeers()) {
+                history.fault("snapshot", peer.getId().toString());
+                final org.apache.ratis.protocol.RaftClientReply reply = client.getSnapshotManagementApi(peer.getId())
+                    .create(true, 10000);
+                assertTrue(reply.isSuccess());
+                snapshots.put(peer.getId(), reply.getLogIndex());
+              }
             }
           }
+          history.fault("crash-all", cluster.group.toString());
+          for (RaftPeer peer : cluster.group.getPeers()) {
+            cluster.crash(peer.getId());
+          }
+          history.fault("recover-all", cluster.group.toString());
+          cluster.start(false);
+          for (RaftPeer peer : cluster.group.getPeers()) {
+            final long loaded = cluster.snapshotIndex(peer.getId());
+            assertTrue(loaded >= snapshots.getOrDefault(peer.getId(), -1L));
+            history.putMetadata("loadedSnapshot." + peer.getId(), Long.toString(loaded));
+          }
+          writeUntilReady(cluster, history, null);
+          finalReads(cluster, history);
         }
-        history.fault("crash-all", cluster.group.toString());
-        for (RaftPeer peer : cluster.group.getPeers()) {
-          cluster.crash(peer.getId());
-        }
-        history.fault("recover-all", cluster.group.toString());
-        cluster.start(false);
-        for (RaftPeer peer : cluster.group.getPeers()) {
-          final long loaded = cluster.snapshotIndex(peer.getId());
-          assertTrue(loaded >= snapshots.getOrDefault(peer.getId(), -1L));
-          history.putMetadata("loadedSnapshot." + peer.getId(), Long.toString(loaded));
-        }
-        writeUntilReady(cluster, history, null);
-        finalReads(cluster, history);
       }
-    } catch (Throwable failure) {
-      history.putMetadata("harnessFailure", failure.toString());
-      throw failure;
-    } finally {
-      history.write(report);
-    }
-    assertTrue(history.countSuccessful("increment") >= 8, "Insufficient write coverage; " + report);
-    assertTrue(history.countSuccessful("query") >= 3, "Insufficient read coverage; " + report);
-    assertEquals(LinearizabilityChecker.Verdict.VALID, checker.check(report), "See " + report);
+      assertTrue(history.countSuccessful("increment") >= 8, "Insufficient write coverage; " + report);
+      assertTrue(history.countSuccessful("query") >= 3, "Insufficient read coverage; " + report);
+    });
   }
 
   private RaftPeerId writeUntilReady(ProcessCluster cluster, ClientHistory<Operation, Long> history, RaftPeerId preferred) throws Exception {

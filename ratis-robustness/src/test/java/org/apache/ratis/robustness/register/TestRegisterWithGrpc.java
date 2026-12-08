@@ -32,7 +32,7 @@ import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.retry.RetryPolicies;
 import org.apache.ratis.robustness.ClientHistory;
 import org.apache.ratis.robustness.GrpcFaultInjection;
-import org.apache.ratis.robustness.LinearizabilityChecker;
+import org.apache.ratis.robustness.RobustnessRun;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.RaftServerConfigKeys.Read.ReadIndex.Type;
 import org.apache.ratis.server.impl.BlockRequestHandlingInjection;
@@ -45,14 +45,12 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -132,11 +130,11 @@ public class TestRegisterWithGrpc extends BaseTest {
     assertTrue(operations >= 10 && operations <= 300, "operations must be between 10 and 300");
     assertTrue(cycles >= (campaign? 3 : 1) && cycles <= 12, "campaign cycles must be between 3 and 12");
     assertTrue(operations >= cycles * 4, "Provide at least four operations per cycle");
-    final Path report = Paths.get(System.getProperty("ratis.robustness.reports", "target/robustness/histories"))
-        .resolve("REGISTER-" + (campaign? "CAMPAIGN" : "CONCURRENT") + "-" + type + "-lease" + lease
-            + "-keys" + keyCount + "-seed" + seed + "-" + UUID.randomUUID());
-    final ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history = new ClientHistory<>(RegisterHistoryAdapter.INSTANCE);
-    history.putMetadata("seed", Long.toString(seed));
+    final RobustnessRun<RegisterStateMachine.Request, RegisterStateMachine.Reply> run = RobustnessRun.create(
+        RegisterHistoryAdapter.INSTANCE,
+        "REGISTER-" + (campaign? "CAMPAIGN" : "CONCURRENT") + "-" + type + "-lease" + lease + "-keys" + keyCount, seed);
+    final Path report = run.getReportDirectory();
+    final ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history = run.getHistory();
     history.putMetadata("baseSeed", Long.toString(baseSeed));
     history.putMetadata("round", Integer.toString(round));
     history.putMetadata("readIndex", type.name());
@@ -145,8 +143,6 @@ public class TestRegisterWithGrpc extends BaseTest {
     history.putMetadata("workers", Integer.toString(workerCount));
     history.putMetadata("operationsPerWorker", Integer.toString(operations));
     history.putMetadata("cycles", Integer.toString(cycles));
-    history.putMetadata("revision", System.getProperty("ratis.robustness.revision", "unknown"));
-    history.putMetadata("workingTreeDirty", System.getProperty("ratis.robustness.dirty", "unknown"));
     final GrpcFaultInjection faults = new GrpcFaultInjection(history);
     final Parameters parameters = new Parameters();
     GrpcConfigKeys.Server.setServicesCustomizer(parameters, faults);
@@ -160,25 +156,21 @@ public class TestRegisterWithGrpc extends BaseTest {
     RaftServerConfigKeys.Snapshot.setAutoTriggerEnabled(properties, false);
     RaftServerConfigKeys.Snapshot.setTriggerWhenStopEnabled(properties, false);
     RaftServerConfigKeys.Snapshot.setCreationGap(properties, 1);
-    try (MiniRaftClusterWithGrpc cluster = new MiniRaftClusterWithGrpc(
-        new String[]{"s0", "s1", "s2"}, properties, parameters)) {
-      cluster.start();
-      history.putMetadata("group", cluster.getGroup().toString());
-      RaftTestUtil.waitForLeader(cluster);
-      exerciseABA(cluster, history);
-      exercise(cluster, history, faults, workerCount, operations, keyCount, cycles, campaign, seed);
-    } catch (Throwable failure) {
-      history.putMetadata("harnessFailure", failure.toString());
-      throw failure;
-    } finally {
+    run.execute(() -> {
+      try (MiniRaftClusterWithGrpc cluster = new MiniRaftClusterWithGrpc(
+          new String[]{"s0", "s1", "s2"}, properties, parameters)) {
+        cluster.start();
+        history.putMetadata("group", cluster.getGroup().toString());
+        RaftTestUtil.waitForLeader(cluster);
+        exerciseABA(cluster, history);
+        exercise(cluster, history, faults, workerCount, operations, keyCount, cycles, campaign, seed);
+      }
+      assertTrue(history.countSuccessful("get") > 3, "Insufficient successful reads; " + report);
+      assertTrue(history.countSuccessful("cas") > 1, "Insufficient CAS coverage; " + report);
+    }, () -> {
       faults.clear();
       BlockRequestHandlingInjection.getInstance().unblockAll();
-      history.write(report);
-    }
-    assertTrue(history.countSuccessful("get") > 3, "Insufficient successful reads; " + report);
-    assertTrue(history.countSuccessful("cas") > 1, "Insufficient CAS coverage; " + report);
-    assertEquals(LinearizabilityChecker.Verdict.VALID,
-        LinearizabilityChecker.fromSystemProperties().check(report), "See " + report);
+    });
   }
 
   private void exerciseABA(MiniRaftCluster cluster, ClientHistory<RegisterStateMachine.Request, RegisterStateMachine.Reply> history) throws Exception {

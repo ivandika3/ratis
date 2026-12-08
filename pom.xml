@@ -1039,6 +1039,7 @@
         <!-- Surefire and the Python execution check share this selection. -->
         <test>
           org.apache.ratis.robustness.TestClientHistory,
+          org.apache.ratis.robustness.TestRobustnessRun,
           org.apache.ratis.examples.register.TestRegisterStateMachine,
           org.apache.ratis.examples.register.TestRegisterSnapshots,
           org.apache.ratis.robustness.register.TestRegisterWithGrpc#testRegisters+testCampaign,
