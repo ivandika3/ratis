@@ -343,6 +343,16 @@ public abstract class RaftLogBase implements RaftLog {
     return runner.runSequentially(() -> appendImpl(entries));
   }
 
+  @Override
+  public AppendResult tryAppend(List<LogEntryProto> entries, Runnable beforeAppend) {
+    return AppendResult.accepted(runner.runSequentially(() -> appendImpl(entries, beforeAppend)));
+  }
+
+  protected List<CompletableFuture<Long>> appendImpl(List<LogEntryProto> entries, Runnable beforeAppend) {
+    beforeAppend.run();
+    return appendImpl(entries);
+  }
+
   protected abstract List<CompletableFuture<Long>> appendImpl(List<LogEntryProto> entries);
 
   @Override

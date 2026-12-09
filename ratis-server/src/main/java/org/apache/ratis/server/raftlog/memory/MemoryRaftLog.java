@@ -142,6 +142,8 @@ public class MemoryRaftLog extends RaftLogBase {
     checkLogState();
     try(AutoCloseableLock writeLock = writeLock()) {
       Preconditions.assertTrue(index >= 0);
+      Preconditions.assertTrue(index > getLastCommittedIndex(),
+          "Cannot truncate committed log entries: index=%s, committedIndex=%s", index, getLastCommittedIndex());
       entries.truncate(Math.toIntExact(index));
     }
     return CompletableFuture.completedFuture(index);
@@ -182,11 +184,24 @@ public class MemoryRaftLog extends RaftLogBase {
 
   @Override
   public List<CompletableFuture<Long>> appendImpl(List<LogEntryProto> logEntryProtos) {
+    return appendImpl(logEntryProtos, () -> { });
+  }
+
+  @Override
+  protected List<CompletableFuture<Long>> appendImpl(List<LogEntryProto> logEntryProtos, Runnable beforeAppend) {
     checkLogState();
     if (logEntryProtos == null || logEntryProtos.isEmpty()) {
       return Collections.emptyList();
     }
     try(AutoCloseableLock writeLock = writeLock()) {
+      for (LogEntryProto entry : logEntryProtos) {
+        if (entry.getIndex() > getLastCommittedIndex()) {
+          break;
+        }
+        Preconditions.assertTrue(contains(TermIndex.valueOf(entry)),
+            "Cannot replace committed log entry: entry=%s, committedIndex=%s",
+            TermIndex.valueOf(entry), getLastCommittedIndex());
+      }
       // Before truncating the entries, we first need to check if some
       // entries are duplicated. If the leader sends entry 6, entry 7, then
       // entry 6 again, without this check the follower may truncate entry 7
@@ -212,6 +227,7 @@ public class MemoryRaftLog extends RaftLogBase {
       } else {
         futures = new ArrayList<>(logEntryProtos.size() - index);
       }
+      beforeAppend.run();
       for (int i = index; i < logEntryProtos.size(); i++) {
         LogEntryProto logEntryProto = logEntryProtos.get(i);
         this.entries.add(logEntryProto);
