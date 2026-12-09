@@ -27,8 +27,15 @@ fi
 
 _install_spotbugs() {
   local url="https://github.com/spotbugs/spotbugs/releases/download/${SPOTBUGS_VERSION}/spotbugs-${SPOTBUGS_VERSION}.tgz"
+  local archive status=0
   echo "$url"
-  curl -LSs "$url" | tar -xz -f - || exit 1
+  archive="$(mktemp ./spotbugs-download.XXXXXX)" || return 1
+  curl --fail --location --silent --show-error --retry 5 --retry-delay 2 --output "$archive" "$url" || status=$?
+  if [[ "$status" -eq 0 ]]; then
+    tar -xz -f "$archive" || status=$?
+  fi
+  rm -f "$archive"
+  [[ "$status" -eq 0 ]] || return "$status"
   find "spotbugs-${SPOTBUGS_VERSION}"/bin -type f -print0 | xargs -0 --no-run-if-empty chmod +x
 }
 

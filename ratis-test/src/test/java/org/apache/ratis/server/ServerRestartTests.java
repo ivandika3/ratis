@@ -27,16 +27,20 @@ import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.protocol.exceptions.ChecksumException;
 import org.apache.ratis.protocol.Message;
 import org.apache.ratis.protocol.RaftClientReply;
+import org.apache.ratis.protocol.RaftGroupMemberId;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.protocol.exceptions.StateMachineException;
 import org.apache.ratis.server.protocol.TermIndex;
 import org.apache.ratis.server.raftlog.LogProtoUtils;
 import org.apache.ratis.server.raftlog.RaftLog;
 import org.apache.ratis.server.raftlog.RaftLogIOException;
+import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLog;
 import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLogFormat;
 import org.apache.ratis.server.RaftServerConfigKeys.Log;
 import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLogTestUtils;
 import org.apache.ratis.server.raftlog.segmented.TestSegmentedRaftLog;
+import org.apache.ratis.server.storage.RaftStorage;
+import org.apache.ratis.server.storage.RaftStorageTestUtils;
 import org.apache.ratis.statemachine.impl.SimpleStateMachine4Testing;
 import org.apache.ratis.statemachine.StateMachine;
 import org.apache.ratis.util.FileUtils;
@@ -281,12 +285,25 @@ public abstract class ServerRestartTests<CLUSTER extends MiniRaftCluster>
       }
     }
 
-    // take snapshot and truncate last (metadata) entry
+    // Save a snapshot before simulating the loss of the leader's last metadata entry offline.
+    final File leaderStorageDir = leader.getRaftStorage().getStorageDir().getRoot();
+    final RaftGroupMemberId leaderMemberId = leader.getMemberId();
     leaderStateMachine.takeSnapshot();
-    leaderLog.truncate(lastIndex);
 
     // kill all servers
     ids.forEach(cluster::killServer);
+
+    // Recover only the log, without the state machine snapshot, so its metadata determines the committed index.
+    // Removing the last metadata entry must not bypass committed-entry protection on a live division.
+    try (RaftStorage storage = RaftStorageTestUtils.newRaftStorage(leaderStorageDir);
+         SegmentedRaftLog recovered = SegmentedRaftLog.newBuilder()
+             .setMemberId(leaderMemberId).setStorage(storage).setProperties(cluster.getProperties()).build()) {
+      recovered.open(RaftLog.INVALID_LOG_INDEX, null);
+      Assertions.assertTrue(recovered.getLastCommittedIndex() < lastIndex);
+      recovered.truncate(lastIndex).get(10, TimeUnit.SECONDS);
+      Assertions.assertNull(recovered.get(lastIndex), "The last metadata entry must be absent before restart");
+      Assertions.assertEquals(lastIndex - 1, recovered.getLastEntryTermIndex().getIndex());
+    }
 
     // Restart and kill servers one by one so that they won't talk to each other.
     for(RaftPeerId id : ids) {
