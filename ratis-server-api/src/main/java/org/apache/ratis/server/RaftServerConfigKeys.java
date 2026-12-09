@@ -312,6 +312,29 @@ public interface RaftServerConfigKeys {
         set(properties::setEnum, TYPE_KEY, type);
       }
 
+      /** Server-wide limits for completed follower queries waiting to publish their read index. */
+      interface Pending {
+        String PREFIX = ReadIndex.PREFIX + ".pending";
+        String ELEMENT_LIMIT_KEY = PREFIX + ".element-limit";
+        int ELEMENT_LIMIT_DEFAULT = 4096;
+        static int elementLimit(RaftProperties properties) {
+          return getInt(properties::getInt, ELEMENT_LIMIT_KEY, ELEMENT_LIMIT_DEFAULT, getDefaultLog(), requireMin(1));
+        }
+        static void setElementLimit(RaftProperties properties, int limit) {
+          setInt(properties::setInt, ELEMENT_LIMIT_KEY, limit, requireMin(1));
+        }
+
+        String BYTE_LIMIT_KEY = PREFIX + ".byte-limit";
+        SizeInBytes BYTE_LIMIT_DEFAULT = SizeInBytes.valueOf("64MB");
+        static SizeInBytes byteLimit(RaftProperties properties) {
+          return getSizeInBytes(properties::getSizeInBytes, BYTE_LIMIT_KEY, BYTE_LIMIT_DEFAULT, getDefaultLog(),
+              requireMinSizeInByte(SizeInBytes.valueOf(1)));
+        }
+        static void setByteLimit(RaftProperties properties, SizeInBytes limit) {
+          setSizeInBytes(properties::set, BYTE_LIMIT_KEY, limit, requireMin(1L), requireMax((long) Integer.MAX_VALUE));
+        }
+      }
+
       String REPLIED_INDEX_BATCH_INTERVAL_KEY = PREFIX + ".replied-index.batch-interval";
       TimeDuration REPLIED_INDEX_BATCH_INTERVAL_DEFAULT = TimeDuration.valueOf(10, TimeUnit.MILLISECONDS);
       static TimeDuration repliedIndexBatchInterval(RaftProperties properties) {

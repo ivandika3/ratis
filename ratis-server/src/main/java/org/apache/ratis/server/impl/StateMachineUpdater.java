@@ -21,6 +21,7 @@ import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.metrics.Timekeeper;
 import org.apache.ratis.proto.RaftProtos.CommitInfoProto;
 import org.apache.ratis.protocol.Message;
+import org.apache.ratis.protocol.exceptions.ReadException;
 import org.apache.ratis.protocol.exceptions.StateMachineException;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.protocol.TermIndex;
@@ -46,6 +47,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
+import java.util.function.Supplier;
 import java.util.stream.LongStream;
 
 /**
@@ -92,6 +94,7 @@ class StateMachineUpdater implements Runnable {
   private final MemoizedSupplier<StateMachineMetrics> stateMachineMetrics;
 
   private final LongConsumer appliedIndexConsumer;
+  private final ReadRequests.ReadIndexQueue completedAppliedIndex;
 
   private volatile boolean isRemoving;
 
@@ -99,6 +102,9 @@ class StateMachineUpdater implements Runnable {
       ServerState serverState, long lastAppliedIndex, RaftProperties properties, LongConsumer appliedIndexConsumer) {
     this.name = ServerStringUtils.generateUnifiedName(serverState.getMemberId(), getClass());
     this.appliedIndexConsumer = appliedIndexConsumer;
+    this.completedAppliedIndex = RaftServerConfigKeys.Read.ReadIndex.type(properties)
+        == RaftServerConfigKeys.Read.ReadIndex.Type.APPLIED_INDEX
+        ? new ReadRequests.ReadIndexQueue(lastAppliedIndex, RaftServerConfigKeys.Read.timeout(properties), 0) : null;
     this.infoIndexChange = s -> LOG.info("{}: {}", name, s);
     this.debugIndexChange = s -> LOG.debug("{}: {}", name, s);
 
@@ -257,6 +263,9 @@ class StateMachineUpdater implements Runnable {
     snapshotIndex.setUnconditionally(i, infoIndexChange);
     appliedIndex.setUnconditionally(i, infoIndexChange);
     notifyAppliedIndex(i);
+    if (completedAppliedIndex != null) {
+      completedAppliedIndex.complete(i);
+    }
     state = State.RUNNING;
   }
 
@@ -285,6 +294,10 @@ class StateMachineUpdater implements Runnable {
           f.thenAccept(m -> notifyAppliedIndex(incremented));
         } else {
           notifyAppliedIndex(incremented);
+        }
+        // Publication must cover completion of the entire prefix, including asynchronous applications.
+        if (completedAppliedIndex != null) {
+          applyLogFutures.thenRun(() -> completedAppliedIndex.complete(incremented));
         }
       } else {
         LOG.debug("{}: logEntry {} is null. There may be snapshot to load. state:{}",
@@ -392,5 +405,9 @@ class StateMachineUpdater implements Runnable {
     return Optional.ofNullable(stateMachine.getLastAppliedTermIndex())
         .map(TermIndex::getIndex)
         .orElse(RaftLog.INVALID_LOG_INDEX);
+  }
+
+  CompletableFuture<Long> waitToFinish(long index, Supplier<ReadException> checkReadException) {
+    return completedAppliedIndex.add(index, checkReadException);
   }
 }

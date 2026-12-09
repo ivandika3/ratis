@@ -190,6 +190,7 @@ class RaftServerProxy implements RaftServer {
   private final RaftPeerId id;
   private final Supplier<RaftPeer> peerSupplier = JavaUtils.memoize(this::buildRaftPeer);
   private final RaftProperties properties;
+  private final PendingRead.Limits pendingReadLimits;
   private final StateMachine.Registry stateMachineRegistry;
   private final LifeCycle lifeCycle;
 
@@ -210,6 +211,7 @@ class RaftServerProxy implements RaftServer {
     VersionInfo.load(getClass()).printStartupMessages(id, LOG::info);
 
     this.properties = properties;
+    this.pendingReadLimits = new PendingRead.Limits(properties);
     this.stateMachineRegistry = stateMachineRegistry;
 
     final RpcType rpcType = RaftConfigKeys.Rpc.type(properties, LOG::info);
@@ -352,6 +354,10 @@ class RaftServerProxy implements RaftServer {
   @Override
   public RaftProperties getProperties() {
     return properties;
+  }
+
+  PendingRead.Limits getPendingReadLimits() {
+    return pendingReadLimits;
   }
 
   @Override

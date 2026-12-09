@@ -204,6 +204,8 @@ class AppendEntriesHandler {
             getMemberId(), toAppendEntriesReplyString(reply), leaderTerm, replyTerm);
         return reply;
       }
+      // Record the advertised read bound before application can expose any of these entries.
+      server.getReadRequestHandler().onLeaderCommitIndex(leaderId, leaderTerm, proto.getLeaderCommit());
       final boolean updated = state.updateCommitIndex(commitIndex, currentTerm, false);
       if (updated) {
         server.updateCommitInfoCache();

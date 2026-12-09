@@ -37,16 +37,23 @@ import org.apache.ratis.protocol.exceptions.StateMachineException;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.leader.LogAppender;
 import org.apache.ratis.server.raftlog.RaftLog;
+import org.apache.ratis.server.raftlog.RaftLogIndex;
 import org.apache.ratis.statemachine.StateMachine;
 import org.apache.ratis.util.JavaUtils;
 import org.apache.ratis.util.LifeCycle;
+import org.apache.ratis.util.TimeDuration;
+import org.apache.ratis.util.TimeoutExecutor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.ratis.server.impl.ServerProtoUtils.toReadIndexReplyProto;
 import static org.apache.ratis.server.impl.ServerProtoUtils.toReadIndexRequestProto;
@@ -59,6 +66,50 @@ class ReadRequestHandler {
   private final ServerState state;
   private final StateMachine stateMachine;
   private final RaftServerConfigKeys.Read.Option readOption;
+  private final TimeDuration readTimeout;
+  private final Set<PendingRead<?>> pendingReads = ConcurrentHashMap.newKeySet();
+
+  private static final class LeaderCommitIndex {
+    private final RaftPeerId leaderId;
+    private final long term;
+    private final RaftLogIndex index = new RaftLogIndex("leaderCommitIndex", RaftLog.INVALID_LOG_INDEX);
+
+    LeaderCommitIndex(RaftPeerId leaderId, long term) {
+      this.leaderId = leaderId;
+      this.term = term;
+    }
+  }
+
+  private volatile LeaderCommitIndex leaderCommitIndex = new LeaderCommitIndex(null, 0);
+
+  /** Connect cancellation only when a read actually retains a completed query. */
+  private static final class ReadCompletion {
+    private volatile CompletableFuture<?> future;
+    private volatile PendingRead<?> pending;
+
+    void setFuture(CompletableFuture<?> value) {
+      future = value;
+      connectCancellation();
+    }
+
+    void setPending(PendingRead<?> value) {
+      pending = value;
+      value.getFuture().whenComplete((r, e) -> pending = null);
+      connectCancellation();
+    }
+
+    private void connectCancellation() {
+      final CompletableFuture<?> read = future;
+      final PendingRead<?> retained = pending;
+      if (read != null && retained != null) {
+        read.whenComplete((r, e) -> {
+          if (read.isCancelled()) {
+            retained.complete(new CancellationException("Read cancelled during publication"));
+          }
+        });
+      }
+    }
+  }
 
   private final CompletableFuture<RaftClientReply> dummySuccessReply;
 
@@ -67,6 +118,7 @@ class ReadRequestHandler {
     this.state = server.getState();
     this.stateMachine = server.getStateMachine();
     this.readOption = RaftServerConfigKeys.Read.option(properties);
+    this.readTimeout = RaftServerConfigKeys.Read.timeout(properties);
 
     this.dummySuccessReply = CompletableFuture.completedFuture(RaftClientReply.newBuilder()
         .setClientId(ClientId.emptyClientId())
@@ -78,6 +130,116 @@ class ReadRequestHandler {
 
   RaftGroupMemberId getMemberId() {
     return state.getMemberId();
+  }
+
+  void onLeaderChanged() {
+    synchronized (server) {
+      leaderCommitIndex = new LeaderCommitIndex(state.getLeaderId(), state.getCurrentTerm());
+      failPendingReads(new ReadIndexException(getMemberId() + ": leader changed during read publication"));
+    }
+  }
+
+  void failPendingReads(Throwable exception) {
+    pendingReads.forEach(read -> read.complete(exception));
+  }
+
+  void onLeaderCommitIndex(RaftPeerId leaderId, long term, long commitIndex) {
+    final LeaderCommitIndex current = leaderCommitIndex;
+    if (current.term == term && Objects.equals(current.leaderId, leaderId) && commitIndex > current.index.get()) {
+      current.index.updateToMax(commitIndex, info -> LOG.debug("{}: {}", getMemberId(), info));
+    }
+  }
+
+  private <REPLY> CompletableFuture<REPLY> onReadCompleted(
+      CompletableFuture<REPLY> queryFuture, ReadCompletion completion) {
+    if (completion == null) {
+      return queryFuture.thenApply(reply -> {
+        if (!(reply instanceof RaftClientReply) || ((RaftClientReply) reply).isSuccess()) {
+          final LeaderStateImpl leader = server.getRole().getLeaderState().orElseThrow(
+              () -> new CompletionException(new ReadIndexException(getMemberId() + ": leader changed during read")));
+          leader.onReadCompleted();
+        }
+        return reply;
+      });
+    }
+    return queryFuture.thenCompose(reply -> {
+      if (reply instanceof RaftClientReply && !((RaftClientReply) reply).isSuccess()) {
+        return queryFuture;
+      }
+      final LeaderStateImpl leader = server.getRole().getLeaderState().orElse(null);
+      if (leader != null) {
+        leader.onReadCompleted();
+        return queryFuture;
+      }
+      final long index = state.getLastAppliedIndex();
+      final LeaderCommitIndex current = leaderCommitIndex;
+      if (index <= current.index.get()) {
+        return queryFuture;
+      }
+      return publishReadIndex(reply, index, current, completion);
+    });
+  }
+
+  private <REPLY> CompletableFuture<REPLY> publishReadIndex(
+      REPLY reply, long index, LeaderCommitIndex current, ReadCompletion completion) {
+    final PendingRead<REPLY> pending;
+    synchronized (server) {
+      if (leaderCommitIndex != current || current.leaderId == null || current.term != state.getCurrentTerm()
+          || !server.getInfo().isAlive()) {
+        return JavaUtils.completeExceptionally(new ReadIndexException(getMemberId() + ": leader changed"));
+      }
+      final Message message = reply instanceof RaftClientReply
+          ? ((RaftClientReply) reply).getMessage() : (Message) reply;
+      try {
+        pending = new PendingRead<>(reply, Message.getSize(message), server.getRaftServer().getPendingReadLimits());
+      } catch (ReadIndexException e) {
+        return JavaUtils.completeExceptionally(e);
+      }
+      pendingReads.add(pending);
+    }
+    // RPC and timer callbacks must not retain the completed future (and its result) after cleanup.
+    final AtomicReference<PendingRead<REPLY>> retained = new AtomicReference<>(pending);
+    pending.getFuture().whenComplete((r, e) -> {
+      retained.set(null);
+      pendingReads.remove(pending);
+    });
+    completion.setPending(pending);
+    if (pending.getFuture().isDone()) {
+      return pending.getFuture();
+    }
+    TimeoutExecutor.getInstance().onTimeout(readTimeout, () -> {
+      final PendingRead<REPLY> read = retained.get();
+      if (read != null) {
+        read.complete(new ReadIndexException(getMemberId() + ": timeout publishing read index " + index));
+      }
+    }, LOG, () -> "Failed to time out read publication");
+    final ReadIndexRequestProto request = toReadIndexRequestProto(ClientId.emptyClientId(),
+        ReadRequestTypeProto.getDefaultInstance(), getMemberId(), current.leaderId).toBuilder()
+        .setMinIndex(index).setLeaderTerm(current.term).build();
+    try {
+      server.getServerRpc().async().readIndexAsync(request).whenComplete((response, error) -> {
+        final PendingRead<REPLY> read = retained.get();
+        if (read == null) {
+          return;
+        }
+        if (error == null && (!response.getServerReply().getSuccess() || response.getReadIndex() < index)) {
+          error = new ReadIndexException(getMemberId() + ": leader did not publish read index " + index);
+        }
+        synchronized (server) {
+          if (leaderCommitIndex != current || current.term != state.getCurrentTerm()) {
+            error = new ReadIndexException(getMemberId() + ": leader changed during read publication");
+          } else if (error == null) {
+            onLeaderCommitIndex(current.leaderId, current.term, response.getReadIndex());
+          }
+        }
+        read.complete(error == null || error instanceof ReadIndexException ? error
+            : new ReadIndexException(getMemberId() + ": failed publishing read index " + index,
+                JavaUtils.unwrapCompletionException(error)));
+      });
+    } catch (IOException | RuntimeException e) {
+      pending.complete(new ReadIndexException(getMemberId() + ": failed publishing read index " + index, e));
+    }
+    return pending.getFuture();
   }
 
   CompletableFuture<RaftClientReply> staleReadAsync(RaftClientRequest request) {
@@ -157,14 +319,15 @@ class ReadRequestHandler {
       return stateMachine.query(queryMessage);
     } else if (readOption == RaftServerConfigKeys.Read.Option.LINEARIZABLE) {
       final LeaderStateImpl leader = server.getRole().getLeaderState().orElse(null);
-      return getReadIndex(clientId, readRequestType, leader)
+      final ReadCompletion completion = leader == null ? new ReadCompletion() : null;
+      final CompletableFuture<Message> future = getReadIndex(clientId, readRequestType, leader)
           .thenCompose(readIndex -> state.getReadRequests().waitToAdvance(readIndex,
               () -> getReadExceptionIfInstallingSnapshot("local read")))
-          .thenCompose(readIndex -> stateMachine.query(queryMessage))
-          .thenApply(message -> {
-            server.getRole().getLeaderState().ifPresent(LeaderStateImpl::onReadCompleted);
-            return message;
-          });
+          .thenCompose(readIndex -> onReadCompleted(stateMachine.query(queryMessage), completion));
+      if (completion != null) {
+        completion.setFuture(future);
+      }
+      return future;
     } else {
       throw new IllegalStateException("Unexpected read option: " + readOption);
     }
@@ -184,18 +347,18 @@ class ReadRequestHandler {
       final CompletableFuture<Long> replyFuture;
       replyFuture = getReadIndex(request.getClientId(), request.getType().getRead(), leader);
 
-      return replyFuture
+      final ReadCompletion completion = leader == null ? new ReadCompletion() : null;
+      final CompletableFuture<RaftClientReply> future = replyFuture
           .thenCompose(readIndex -> state.getReadRequests().waitToAdvance(readIndex,
               () -> getReadExceptionIfInstallingSnapshot("read")))
-          .thenCompose(readIndex -> isDummyRead(request)
-              ? CompletableFuture.completedFuture(server.newSuccessReply(request)) : queryStateMachine(request))
-          .thenApply(reply -> {
-            if (reply.isSuccess()) {
-              server.getRole().getLeaderState().ifPresent(LeaderStateImpl::onReadCompleted);
-            }
-            return reply;
-          })
+          .thenCompose(readIndex -> onReadCompleted(isDummyRead(request)
+              ? CompletableFuture.completedFuture(server.newSuccessReply(request))
+              : queryStateMachine(request), completion))
           .exceptionally(e -> readException2Reply(request, e));
+      if (completion != null) {
+        completion.setFuture(future);
+      }
+      return future;
     } else {
       throw new IllegalStateException("Unexpected read option: " + readOption);
     }
@@ -245,6 +408,12 @@ class ReadRequestHandler {
     final LeaderStateImpl leader = server.getRole().getLeaderState().orElse(null);
     if (leader == null) {
       return CompletableFuture.completedFuture(toReadIndexReplyProto(peerId, getMemberId()));
+    }
+
+    if (request.hasMinIndex()) {
+      return leader.publishReadIndex(request.getMinIndex(), request.getLeaderTerm())
+          .thenApply(index -> toReadIndexReplyProto(peerId, getMemberId(), true, index))
+          .exceptionally(throwable -> toReadIndexReplyProto(peerId, getMemberId()));
     }
 
     final RaftClientRequest clientRequest = ClientProtoUtils.toRaftClientRequest(request.getClientRequest());

@@ -66,6 +66,20 @@ term-index before changing the state, and complete the application future only a
 For `APPLIED_INDEX` and `REPLIED_INDEX` reads, `getLastAppliedTermIndex()` must cover all changes a query
 observes before the query completes.
 
+A follower that recovers metadata or installs a snapshot can have applied state beyond the leader's
+advertised read index. Before returning a linearizable query that observes this state, it asks the leader
+to publish the query's applied index for subsequent reads. With `APPLIED_INDEX`, this can wait for the
+leader to finish applying entries. With `REPLIED_INDEX`, it raises the leader's read index without
+waiting for its write replies to be flushed. Ordinary follower reads need no additional request.
+
+Completed queries waiting for publication share server-wide limits configured by
+`raft.server.read.read-index.pending.element-limit` (4096) and
+`raft.server.read.read-index.pending.byte-limit` (64 MB of result content). Reads fail when these limits
+are exhausted or publication exceeds `raft.server.read.timeout`. Publication is not persisted.
+
+During a rolling upgrade, use `COMMIT_INDEX` on all servers. Enable `APPLIED_INDEX` or `REPLIED_INDEX`
+after all servers have been upgraded; older servers do not protect completed follower queries this way.
+
 When supporting `queryStale(request, minIndex)`, a successful query must read state applied through `minIndex`.
 Updating the index first is not sufficient: a query could see the new index before the state has changed.
 Use the same lock for index updates, state changes, and queries, or equivalent synchronization.

@@ -62,6 +62,7 @@ import org.apache.ratis.protocol.exceptions.LeaderNotReadyException;
 import org.apache.ratis.protocol.exceptions.LeaderSteppingDownException;
 import org.apache.ratis.protocol.exceptions.NotLeaderException;
 import org.apache.ratis.protocol.exceptions.RaftException;
+import org.apache.ratis.protocol.exceptions.ReadIndexException;
 import org.apache.ratis.protocol.exceptions.ReconfigurationInProgressException;
 import org.apache.ratis.protocol.exceptions.ResourceUnavailableException;
 import org.apache.ratis.protocol.exceptions.ServerNotReadyException;
@@ -527,6 +528,9 @@ class RaftServerImpl implements RaftServer.Division,
 
     final State newState = lifeCycle.transition(current -> current.isClosingOrClosed() ? current
         : current == State.NEW ? State.CLOSED : State.CLOSING);
+    synchronized (this) {
+      readRequestHandler.failPendingReads(new ReadIndexException(getMemberId() + ": server is closing"));
+    }
     if (newState == State.CLOSED) {
       completeClose(cause, allServers);
     }

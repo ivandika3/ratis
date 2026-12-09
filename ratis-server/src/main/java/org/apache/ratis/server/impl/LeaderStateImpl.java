@@ -38,6 +38,7 @@ import org.apache.ratis.protocol.exceptions.LeaderNotReadyException;
 import org.apache.ratis.protocol.exceptions.NotLeaderException;
 import org.apache.ratis.protocol.exceptions.NotReplicatedException;
 import org.apache.ratis.protocol.exceptions.ReadIndexException;
+import org.apache.ratis.protocol.exceptions.ReadException;
 import org.apache.ratis.protocol.exceptions.ReconfigurationTimeoutException;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.RaftServerConfigKeys.Read.ReadIndex.Type;
@@ -1200,6 +1201,49 @@ class LeaderStateImpl implements LeaderState {
     // A query can expose applied writes whose replies are still held by the reply flusher.
     // Publish a bound after the query completes, before its result can cause a later read on another server.
     lastReadIndex.updateToMax(server.getState().getLastAppliedIndex(), info -> LOG.debug("{}: {}", name, info));
+  }
+
+  CompletableFuture<Long> publishReadIndex(long index, long term) {
+    // Confirm leadership using the usual ReadIndex checks before publishing an observed committed index.
+    return getReadIndex(null).thenCompose(ignored -> {
+      synchronized (server) {
+        final ReadException exception = checkReadIndexPublication(index, term);
+        if (exception != null) {
+          return JavaUtils.completeExceptionally(exception);
+        }
+        if (readIndexType == Type.REPLIED_INDEX) {
+          lastReadIndex.updateToMax(index, info -> LOG.debug("{}: {}", name, info));
+        }
+      }
+      return readIndexType == Type.APPLIED_INDEX
+          ? server.getState().getStateMachineUpdater().waitToFinish(index,
+              () -> checkReadIndexPublication(index, term))
+          : CompletableFuture.completedFuture(index);
+    }).thenApply(ignored -> {
+      synchronized (server) {
+        final ReadException exception = checkReadIndexPublication(index, term);
+        if (exception != null) {
+          throw new java.util.concurrent.CompletionException(exception);
+        }
+        final long published = readIndexSupplier.get();
+        if (published < index) {
+          throw new java.util.concurrent.CompletionException(
+              new ReadIndexException(name + ": read index " + index + " has not been published"));
+        }
+        return published;
+      }
+    });
+  }
+
+  private ReadException checkReadIndexPublication(long index, long term) {
+    if (term != currentTerm || term != server.getState().getCurrentTerm()
+        || server.getRole().getLeaderState().orElse(null) != this || !isRunning()) {
+      return new ReadException(name + ": leadership changed while publishing read index " + index);
+    }
+    if (raftLog.getLastCommittedIndex() < index) {
+      return new ReadException(name + ": cannot publish uncommitted read index " + index);
+    }
+    return null;
   }
 
   /**
