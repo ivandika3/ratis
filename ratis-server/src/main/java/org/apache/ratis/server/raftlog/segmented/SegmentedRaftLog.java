@@ -29,6 +29,7 @@ import org.apache.ratis.server.raftlog.LogProtoUtils;
 import org.apache.ratis.server.raftlog.RaftLog;
 import org.apache.ratis.server.raftlog.RaftLogBase;
 import org.apache.ratis.server.raftlog.RaftLogIOException;
+import org.apache.ratis.server.raftlog.RaftLogIndex;
 import org.apache.ratis.server.storage.RaftStorageMetadata;
 import org.apache.ratis.server.storage.RaftStorage;
 import org.apache.ratis.server.raftlog.segmented.LogSegment.LogRecord;
@@ -51,6 +52,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -203,6 +207,10 @@ public final class SegmentedRaftLog extends RaftLogBase {
   private final boolean stateMachineCachingEnabled;
   private final SegmentedRaftLogMetrics metrics;
   private final boolean readLockEnabled;
+  private final ConcurrentMap<TermIndex, CompletableFuture<Long>> pendingAppends = new ConcurrentHashMap<>();
+  /** Logical truncation invalidates old suffix durability before the worker reaches its truncate task. */
+  private final AtomicReference<RaftLogIndex> flushIndexLimit =
+      new AtomicReference<>(new RaftLogIndex("flushIndexLimit", Long.MAX_VALUE));
 
   @SuppressWarnings({"squid:S2095"}) // Suppress closeable  warning
   private SegmentedRaftLog(Builder b) {
@@ -369,10 +377,21 @@ public final class SegmentedRaftLog extends RaftLogBase {
   protected CompletableFuture<Long> truncateImpl(long index) {
     checkLogState();
     try(AutoCloseableLock writeLock = writeLock()) {
+      Preconditions.assertTrue(index > getLastCommittedIndex(),
+          "Cannot truncate committed log entries: index=%s, committedIndex=%s", index, getLastCommittedIndex());
       SegmentedRaftLogCache.TruncationSegments ts = cache.truncate(index);
+      pendingAppends.keySet().removeIf(ti -> ti.getIndex() >= index);
       if (ts != null) {
+        final RaftLogIndex limit = new RaftLogIndex("flushIndexLimit",
+            Math.min(flushIndexLimit.get().get(), index - 1));
+        flushIndexLimit.set(limit);
         Task task = fileLogWorker.truncate(ts, index);
-        return task.getFuture();
+        return task.getFuture().whenComplete((endIndex, exception) -> {
+          if (exception == null) {
+            // A fresh object also lets readers detect a complete truncate cycle while reading the worker index.
+            flushIndexLimit.compareAndSet(limit, new RaftLogIndex("flushIndexLimit", Long.MAX_VALUE));
+          }
+        });
       }
     }
     return CompletableFuture.completedFuture(index);
@@ -440,8 +459,13 @@ public final class SegmentedRaftLog extends RaftLogBase {
       } else {
         cache.appendEntry(entry, LogSegment.Op.WRITE_CACHE_WITHOUT_STATE_MACHINE_CACHE);
       }
-      writeFuture.whenComplete((clientReply, exception) -> appendEntryTimerContext.stop());
-      return writeFuture;
+      // Keep caller completion separate from the worker's task future so close can fail callers safely.
+      final CompletableFuture<Long> pending = writeFuture.thenApply(index -> index);
+      pending.whenComplete((clientReply, exception) -> appendEntryTimerContext.stop());
+      final TermIndex termIndex = TermIndex.valueOf(entry);
+      pendingAppends.put(termIndex, pending);
+      pending.thenRun(() -> pendingAppends.remove(termIndex, pending));
+      return pending;
     } catch (Exception e) {
       LOG.error("{}: Failed to append {}", getName(), toLogEntryString(entry), e);
       throw e;
@@ -461,12 +485,47 @@ public final class SegmentedRaftLog extends RaftLogBase {
   }
 
   @Override
+  public AppendResult tryAppend(List<LogEntryProto> entries) {
+    return tryAppend(entries, () -> { });
+  }
+
+  @Override
+  public AppendResult tryAppend(List<LogEntryProto> entries, Runnable beforeAppend) {
+    checkLogState();
+    try (AutoCloseableLock ignored = writeLock()) {
+      final CompletableFuture<Void> available = fileLogWorker.startAppend();
+      if (available != null) {
+        return AppendResult.retry(available);
+      }
+      try {
+        return super.tryAppend(entries, beforeAppend);
+      } finally {
+        fileLogWorker.endAppend();
+      }
+    }
+  }
+
+  @Override
   public List<CompletableFuture<Long>> appendImpl(List<LogEntryProto> entries) {
+    return appendImpl(entries, () -> { });
+  }
+
+  @Override
+  protected List<CompletableFuture<Long>> appendImpl(List<LogEntryProto> entries, Runnable beforeAppend) {
     checkLogState();
     if (entries == null || entries.isEmpty()) {
       return Collections.emptyList();
     }
     try(AutoCloseableLock writeLock = writeLock()) {
+      // Check the committed prefix before conflict resolution invokes truncation callbacks.
+      for (LogEntryProto entry : entries) {
+        if (entry.getIndex() > getLastCommittedIndex()) {
+          break;
+        }
+        Preconditions.assertTrue(contains(TermIndex.valueOf(entry)),
+            "Cannot replace committed log entry: entry=%s, committedIndex=%s",
+            TermIndex.valueOf(entry), getLastCommittedIndex());
+      }
       final TruncateIndices ti = cache.computeTruncateIndices(server::notifyTruncatedLogEntry, entries);
       final long truncateIndex = ti.getTruncateIndex();
       final int index = ti.getArrayIndex();
@@ -479,6 +538,13 @@ public final class SegmentedRaftLog extends RaftLogBase {
       } else {
         futures = new ArrayList<>(entries.size() - index);
       }
+      for (int i = 0; i < index; i++) {
+        final CompletableFuture<Long> pending = pendingAppends.get(TermIndex.valueOf(entries.get(i)));
+        if (pending != null) {
+          futures.add(pending);
+        }
+      }
+      beforeAppend.run();
       for (int i = index; i < entries.size(); i++) {
         final LogEntryProto entry = entries.get(i);
         futures.add(appendEntry(entry, server.getTransactionContext(entry, true)));
@@ -490,7 +556,13 @@ public final class SegmentedRaftLog extends RaftLogBase {
 
   @Override
   public long getFlushIndex() {
-    return fileLogWorker.getFlushIndex();
+    for (;;) {
+      final RaftLogIndex limit = flushIndexLimit.get();
+      final long flushed = fileLogWorker.getFlushIndex();
+      if (limit == flushIndexLimit.get()) {
+        return Math.max(Math.min(flushed, limit.get()), getSnapshotIndex());
+      }
+    }
   }
 
   @Override
@@ -505,28 +577,25 @@ public final class SegmentedRaftLog extends RaftLogBase {
 
   @Override
   public CompletableFuture<Long> onSnapshotInstalled(long lastSnapshotIndex) {
-    updateSnapshotIndex(lastSnapshotIndex);
-    fileLogWorker.syncWithSnapshot(lastSnapshotIndex);
-    // TODO purge normal/tmp/corrupt snapshot files
-    // if the last index in snapshot is larger than the index of the last
-    // log entry, we should delete all the log entries and their cache to avoid
-    // gaps between log segments.
-
-    // Close open log segment if entries are already included in snapshot
-    LogSegment openSegment = cache.getOpenSegment();
-    if (openSegment != null && openSegment.hasEntries()) {
-      if (LOG.isDebugEnabled()) {
-        LOG.debug("syncWithSnapshot : Found open segment {}, with end index {},"
-                + " snapshotIndex {}", openSegment, openSegment.getEndIndex(),
-            lastSnapshotIndex);
-      }
-      if (openSegment.getEndIndex() <= lastSnapshotIndex) {
-        fileLogWorker.closeLogSegment(openSegment);
-        cache.rollOpenSegment(false);
-        cacheEviction.signal();
+    try (AutoCloseableLock ignored = writeLock()) {
+      fileLogWorker.startSnapshot();
+      try {
+        updateSnapshotIndex(lastSnapshotIndex);
+        final CompletableFuture<Long> synced = fileLogWorker.syncWithSnapshot(lastSnapshotIndex);
+        final LogSegment openSegment = cache.getOpenSegment();
+        if (openSegment != null && openSegment.hasEntries() && openSegment.getEndIndex() <= lastSnapshotIndex) {
+          fileLogWorker.closeLogSegment(openSegment);
+          cache.rollOpenSegment(false);
+          cacheEviction.signal();
+        }
+        return synced.thenCombine(purgeImpl(lastSnapshotIndex), (snapshot, purged) -> {
+          updatePurgeIndex(purged);
+          return purged;
+        });
+      } finally {
+        fileLogWorker.endAppend();
       }
     }
-    return purgeImpl(lastSnapshotIndex).whenComplete((purged, e) -> updatePurgeIndex(purged));
   }
 
   @Override
@@ -537,6 +606,9 @@ public final class SegmentedRaftLog extends RaftLogBase {
       super.close();
       cache.close();
     }
+    final RaftLogIOException exception = new RaftLogIOException(getName() + " is closed");
+    pendingAppends.values().forEach(future -> future.completeExceptionally(exception));
+    pendingAppends.clear();
     fileLogWorker.close();
     storage.close();
     getRaftLogMetrics().unregister();

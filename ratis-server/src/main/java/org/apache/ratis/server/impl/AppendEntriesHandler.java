@@ -30,7 +30,6 @@ import org.apache.ratis.protocol.RaftGroupMemberId;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.protocol.exceptions.ServerNotReadyException;
 import org.apache.ratis.server.RaftServerConfigKeys;
-import org.apache.ratis.server.impl.ServerImplUtils.NavigableIndices;
 import org.apache.ratis.server.protocol.RaftServerProtocol.Op;
 import org.apache.ratis.server.protocol.TermIndex;
 import org.apache.ratis.server.raftlog.RaftLog;
@@ -49,7 +48,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 import static org.apache.ratis.server.impl.ServerImplUtils.assertEntries;
@@ -67,14 +65,16 @@ class AppendEntriesHandler {
   private final RaftServerImpl server;
   private final ServerState state;
   private final StateMachine stateMachine;
-  private final NavigableIndices appendLogTermIndices;
+  private final boolean compose;
+  /** Composed calls wait for logical acceptance, never for disk persistence. Guarded by server. */
+  private CompletableFuture<Void> appendEntriesFuture = CompletableFuture.completedFuture(null);
+  private long appendEntriesTerm = RaftLog.INVALID_LOG_INDEX;
 
   AppendEntriesHandler(RaftServerImpl server, RaftProperties properties) {
     this.server = server;
     this.state = server.getState();
     this.stateMachine = server.getStateMachine();
-    this.appendLogTermIndices = RaftServerConfigKeys.Log.appendEntriesComposeEnabled(properties) ?
-        new NavigableIndices() : null;
+    this.compose = RaftServerConfigKeys.Log.appendEntriesComposeEnabled(properties);
   }
 
   RaftGroupMemberId getMemberId() {
@@ -115,156 +115,142 @@ class AppendEntriesHandler {
 
   private CompletableFuture<AppendEntriesReplyProto> appendEntriesAsync(RaftPeerId leaderId, long callId,
       TermIndex previous, AppendEntriesRequestProto proto) throws IOException {
-    final List<LogEntryProto> entries = proto.getEntriesList();
-    final boolean isHeartbeat = entries.isEmpty();
+    final boolean isHeartbeat = proto.getEntriesCount() == 0;
     logAppendEntries(isHeartbeat, () -> getMemberId() + ": appendEntries* "
         + toAppendEntriesRequestString(proto, stateMachine::toStateMachineLogEntryString));
-
-    final long leaderTerm = proto.getLeaderTerm();
-    final long currentTerm;
-    final long followerCommit = state.getLog().getLastCommittedIndex();
-    final long appliedIndex = state.getLastAppliedIndex();
+    final CompletableFuture<Void> follower;
+    final CompletableFuture<Void> previousAppend;
+    final CompletableFuture<Void> accepted = new CompletableFuture<>();
     final Optional<FollowerState> followerState;
-    final Timekeeper.Context timer = server.getRaftServerMetrics().getFollowerAppendEntryTimer(isHeartbeat).time();
-    final CompletableFuture<Void> future;
     synchronized (server) {
-      // Check life cycle state again to avoid the PAUSING/PAUSED state.
       server.assertLifeCycleState(LifeCycle.States.STARTING_OR_RUNNING);
-      currentTerm = state.getCurrentTerm();
-      final boolean recognized = state.recognizeLeader(Op.APPEND_ENTRIES, leaderId, leaderTerm);
-      if (!recognized) {
-        return CompletableFuture.completedFuture(toAppendEntriesReplyProto(
-            leaderId, getMemberId(), currentTerm, followerCommit, state.getNextIndex(),
-            AppendResult.NOT_LEADER, callId, RaftLog.INVALID_LOG_INDEX, isHeartbeat, appliedIndex));
+      if (!state.recognizeLeader(Op.APPEND_ENTRIES, leaderId, proto.getLeaderTerm())) {
+        return CompletableFuture.completedFuture(reply(leaderId, callId, isHeartbeat,
+            AppendResult.NOT_LEADER, state.getNextIndex(), RaftLog.INVALID_LOG_INDEX));
       }
-      try {
-        future = server.changeToFollowerAndPersistMetadata(leaderTerm, true, Op.APPEND_ENTRIES);
-      } catch (IOException e) {
-        return JavaUtils.completeExceptionally(e);
-      }
+      follower = server.changeToFollowerAndPersistMetadata(proto.getLeaderTerm(), true, Op.APPEND_ENTRIES);
       state.setLeader(leaderId, Op.APPEND_ENTRIES);
-
       server.startFollowerState(proto.getInitializing());
       followerState = server.updateLastRpcTime(FollowerState.UpdateType.APPEND_START);
-
-      // Check that the append entries are not inconsistent. There are 3
-      // scenarios which can result in inconsistency:
-      //      1. There is a snapshot installation in progress
-      //      2. There is an overlap between the snapshot index and the entries
-      //      3. There is a gap between the local log and the entries
-      // In any of these scenarios, we should return an INCONSISTENCY reply
-      // back to leader so that the leader can update this follower's next index.
-      final long inconsistencyReplyNextIndex = checkInconsistentAppendEntries(previous, entries, true);
-      if (inconsistencyReplyNextIndex > RaftLog.INVALID_LOG_INDEX) {
-        final AppendEntriesReplyProto reply = toAppendEntriesReplyProto(
-            leaderId, getMemberId(), currentTerm, followerCommit, inconsistencyReplyNextIndex,
-            AppendResult.INCONSISTENCY, callId, RaftLog.INVALID_LOG_INDEX, isHeartbeat, appliedIndex);
-        LOG.info("{}: appendEntries* reply {}", getMemberId(), toAppendEntriesReplyString(reply));
-        followerState.ifPresent(fs -> fs.updateLastRpcTime(FollowerState.UpdateType.APPEND_COMPLETE));
-        return future.thenApply(dummy -> reply);
+      previousAppend = compose && !isHeartbeat && appendEntriesTerm == proto.getLeaderTerm()
+          ? appendEntriesFuture : CompletableFuture.completedFuture(null);
+      if (compose && !isHeartbeat) {
+        appendEntriesFuture = accepted;
+        appendEntriesTerm = proto.getLeaderTerm();
       }
     }
-    future.join();
-    final AtomicLong rejectedNextIndex = new AtomicLong(RaftLog.INVALID_LOG_INDEX);
-    final CompletableFuture<Void> appendFuture = entries.isEmpty()? CompletableFuture.completedFuture(null)
-        : appendLogTermIndices != null? appendLogTermIndices.append(entries,
-            pending -> appendLog(pending, leaderTerm, previous, rejectedNextIndex))
-        : appendLog(entries, leaderTerm, previous, rejectedNextIndex);
+    final Timekeeper.Context timer = server.getRaftServerMetrics().getFollowerAppendEntryTimer(isHeartbeat).time();
+    final CompletableFuture<Void> ready = follower.thenCombine(previousAppend, (a, b) -> null);
+    final CompletableFuture<AppendEntriesReplyProto> result = compose && !isHeartbeat
+        ? ready.thenComposeAsync(v -> appendLog(leaderId, callId, previous, proto, accepted),
+            server.getServerExecutor())
+        : ready.thenCompose(v -> appendLog(leaderId, callId, previous, proto, accepted));
+    return result.whenComplete((r, t) -> {
+      // Rejection or transient lifecycle changes must not poison the acceptance chain.
+      accepted.complete(null);
+      followerState.ifPresent(fs -> fs.updateLastRpcTime(FollowerState.UpdateType.APPEND_COMPLETE));
+      timer.stop();
+    });
+  }
 
+  private AppendEntriesReplyProto reply(RaftPeerId leaderId, long callId, boolean heartbeat,
+      AppendResult result, long nextIndex, long matchIndex) {
+    return toAppendEntriesReplyProto(leaderId, getMemberId(), state.getCurrentTerm(),
+        state.getLog().getLastCommittedIndex(), nextIndex, result, callId, matchIndex,
+        heartbeat, state.getLastAppliedIndex());
+  }
+
+  /** Accept entries synchronously, or retry after submission capacity becomes available. */
+  private CompletableFuture<AppendEntriesReplyProto> appendLog(RaftPeerId leaderId, long callId,
+      TermIndex previous, AppendEntriesRequestProto proto, CompletableFuture<Void> accepted) {
+    final List<LogEntryProto> entries = proto.getEntriesList();
+    final boolean isHeartbeat = entries.isEmpty();
+    if (!isHeartbeat) {
+      CodeInjectionForTesting.execute(RaftServerImpl.APPEND_ENTRIES_BEFORE_APPEND_LOG,
+          server.getId(), null, entries);
+    }
+    final CompletableFuture<Void> persisted;
+    synchronized (server) {
+      try {
+        server.assertLifeCycleState(LifeCycle.States.STARTING_OR_RUNNING);
+        if (state.getCurrentTerm() != proto.getLeaderTerm()) {
+          return CompletableFuture.completedFuture(reply(leaderId, callId, isHeartbeat,
+              AppendResult.NOT_LEADER, state.getNextIndex(), RaftLog.INVALID_LOG_INDEX));
+        }
+        final long nextIndex = checkInconsistentAppendEntries(previous, entries);
+        if (nextIndex > RaftLog.INVALID_LOG_INDEX) {
+          return CompletableFuture.completedFuture(reply(leaderId, callId, isHeartbeat,
+              AppendResult.INCONSISTENCY, nextIndex, RaftLog.INVALID_LOG_INDEX));
+        }
+        if (isHeartbeat) {
+          persisted = CompletableFuture.completedFuture(null);
+        } else {
+          final RaftLog.AppendResult append = state.getLog().tryAppend(entries, () -> {
+            try {
+              state.updateConfiguration(entries);
+            } catch (IOException e) {
+              throw new CompletionException(e);
+            }
+          });
+          if (!append.isAccepted()) {
+            // The notification grants no reservation: revalidate and try again under the monitor.
+            return append.getAvailableFuture().thenComposeAsync(
+                v -> appendLog(leaderId, callId, previous, proto, accepted), server.getServerExecutor());
+          }
+          persisted = JavaUtils.allOf(append.getFutures());
+        }
+        accepted.complete(null);
+      } catch (ServerNotReadyException e) {
+        return JavaUtils.completeExceptionally(e);
+      } catch (RuntimeException e) {
+        // A callback may fail after an accepted prefix has already changed the cache or configuration.
+        server.close(e, false);
+        return JavaUtils.completeExceptionally(e);
+      }
+    }
     server.updateCommitInfoCache(proto.getCommitInfosList());
-
     CodeInjectionForTesting.execute(RaftServerImpl.LOG_SYNC, server.getId(), null);
     if (!isHeartbeat) {
       final long installedIndex = server.getSnapshotInstallationHandler().getInstalledIndex();
       if (installedIndex >= RaftLog.LEAST_VALID_LOG_INDEX) {
-        LOG.info("{}: Follower has completed install the snapshot {}.", server, installedIndex);
         stateMachine.event().notifySnapshotInstalled(InstallSnapshotResult.SUCCESS, installedIndex, server.getPeer());
       }
     }
-
     final long commitIndex = effectiveCommitIndex(proto.getLeaderCommit(), previous, entries.size());
     final long matchIndex = isHeartbeat? RaftLog.INVALID_LOG_INDEX: entries.get(entries.size() - 1).getIndex();
-    return appendFuture.whenCompleteAsync((r, t) -> {
-      if  (t != null) {
-        LOG.warn("{}: appendEntries* failed: {}", getMemberId(), toLogEntryTermIndexString(entries), t);
-      } else if (LOG.isDebugEnabled()) {
-        LOG.debug("{}: appendEntries* succeeded: {}", getMemberId(), toLogEntryTermIndexString(entries));
-      }
-      followerState.ifPresent(fs -> fs.updateLastRpcTime(FollowerState.UpdateType.APPEND_COMPLETE));
-      timer.stop();
-    }, server.getServerExecutor()).thenApply(v -> {
+    return persisted.thenApplyAsync(v -> {
       synchronized (server) {
         try {
           server.assertLifeCycleState(LifeCycle.States.STARTING_OR_RUNNING);
         } catch (ServerNotReadyException e) {
           throw new CompletionException(e);
         }
-        // Term validation, committing and replying must agree on one server state.
-        final long replyTerm = state.getCurrentTerm();
-        if (replyTerm != leaderTerm) {
-          return toAppendEntriesReplyProto(leaderId, getMemberId(), replyTerm,
-              state.getLog().getLastCommittedIndex(), state.getNextIndex(),
-              AppendResult.NOT_LEADER, callId, RaftLog.INVALID_LOG_INDEX, isHeartbeat, appliedIndex);
+        if (state.getCurrentTerm() != proto.getLeaderTerm()) {
+          return reply(leaderId, callId, isHeartbeat,
+              AppendResult.NOT_LEADER, state.getNextIndex(), RaftLog.INVALID_LOG_INDEX);
         }
         final TermIndex confirmed = isHeartbeat? previous : TermIndex.valueOf(entries.get(entries.size() - 1));
-        final long rejected = rejectedNextIndex.get();
-        if (rejected > RaftLog.INVALID_LOG_INDEX || (confirmed != null && !state.containsTermIndex(confirmed))) {
-          // A composed duplicate may share an older request's future without appending this request's entries.
-          // Never acknowledge a prefix that is only pending or was skipped after a term change.
-          final long next = rejected > RaftLog.INVALID_LOG_INDEX? rejected
-              : Math.min(state.getNextIndex(), confirmed.getIndex());
-          return toAppendEntriesReplyProto(leaderId, getMemberId(), replyTerm,
-              state.getLog().getLastCommittedIndex(), next, AppendResult.INCONSISTENCY,
-              callId, RaftLog.INVALID_LOG_INDEX, isHeartbeat, appliedIndex);
+        if (confirmed != null && !state.containsTermIndex(confirmed)) {
+          return reply(leaderId, callId, isHeartbeat, AppendResult.INCONSISTENCY,
+              Math.min(state.getNextIndex(), confirmed.getIndex()), RaftLog.INVALID_LOG_INDEX);
         }
-        final boolean updated = state.updateCommitIndex(commitIndex, replyTerm, false);
-        if (updated) {
+        if (state.updateCommitIndex(commitIndex, proto.getLeaderTerm(), false)) {
           server.updateCommitInfoCache();
         }
-        final long nextIndex = isHeartbeat? state.getNextIndex(): matchIndex + 1;
-        final AppendEntriesReplyProto reply = toAppendEntriesReplyProto(leaderId, getMemberId(),
-            replyTerm, state.getLog().getLastCommittedIndex(), nextIndex,
-            AppendResult.SUCCESS, callId, matchIndex, isHeartbeat, appliedIndex);
-        logAppendEntries(isHeartbeat, () -> getMemberId()
-            + ": appendEntries* reply " + toAppendEntriesReplyString(reply));
-        return reply;
+        final AppendEntriesReplyProto response = reply(leaderId, callId, isHeartbeat,
+            AppendResult.SUCCESS, isHeartbeat? state.getNextIndex() : matchIndex + 1, matchIndex);
+        logAppendEntries(isHeartbeat, () -> getMemberId() + ": appendEntries* reply "
+            + toAppendEntriesReplyString(response));
+        return response;
+      }
+    }, server.getServerExecutor()).whenComplete((r, t) -> {
+      if (t != null) {
+        LOG.warn("{}: appendEntries* failed: {}", getMemberId(), toLogEntryTermIndexString(entries), t);
       }
     });
   }
 
-  private CompletableFuture<Void> appendLog(List<LogEntryProto> entries, long leaderTerm,
-      TermIndex previous, AtomicLong rejectedNextIndex) {
-    return CompletableFuture.completedFuture(null)
-        .thenComposeAsync(dummy -> {
-          CodeInjectionForTesting.execute(RaftServerImpl.APPEND_ENTRIES_BEFORE_APPEND_LOG,
-              server.getId(), null, entries);
-          synchronized (server) {
-            // Waiting for metadata or an earlier append releases the server monitor. A newer leader may
-            // already have replaced this suffix; validating only the eventual reply is too late.
-            if (state.getCurrentTerm() != leaderTerm) {
-              return CompletableFuture.completedFuture(null);
-            }
-            if (!LifeCycle.States.STARTING_OR_RUNNING.contains(server.getInfo().getLifeCycleState())) {
-              // A pause is transient. Fail only this RPC below, not the shared composed append chain.
-              return CompletableFuture.completedFuture(null);
-            }
-            try {
-              final long next = checkInconsistentAppendEntries(previous, entries, false);
-              if (next > RaftLog.INVALID_LOG_INDEX) {
-                rejectedNextIndex.set(next);
-                return CompletableFuture.completedFuture(null);
-              }
-              state.updateConfiguration(entries);
-              return JavaUtils.allOf(state.getLog().append(entries));
-            } catch (IOException e) {
-              return JavaUtils.completeExceptionally(e);
-            }
-          }
-        }, server.getServerExecutor());
-  }
-
-  private long checkInconsistentAppendEntries(TermIndex previous, List<LogEntryProto> entries,
-      boolean includePending) {
+  private long checkInconsistentAppendEntries(TermIndex previous, List<LogEntryProto> entries) {
     // Check if a snapshot installation through state machine is in progress.
     final long installSnapshot = server.getSnapshotInstallationHandler().getInProgressInstallSnapshotIndex();
     if (installSnapshot != RaftLog.INVALID_LOG_INDEX) {
@@ -289,7 +275,6 @@ class AppendEntriesHandler {
 
     // Check if "previous" is contained in current state.
     if (previous != null
-        && !(includePending && appendLogTermIndices != null && appendLogTermIndices.contains(previous))
         && !state.containsTermIndex(previous)) {
       final long replyNextIndex = Math.min(state.getNextIndex(), previous.getIndex());
       LOG.info("{}: Failed appendEntries, previous log entry {} not found", getMemberId(), previous);

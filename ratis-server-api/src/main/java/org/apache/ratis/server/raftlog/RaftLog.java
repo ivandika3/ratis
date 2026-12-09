@@ -28,6 +28,7 @@ import org.slf4j.LoggerFactory;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.Objects;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
@@ -45,6 +46,61 @@ public interface RaftLog extends RaftLogSequentialOps, Closeable {
 
   /** Is this log already opened but not yet closed? */
   boolean isOpened();
+
+  /** The result of attempting to accept entries without waiting for submission capacity. */
+  final class AppendResult {
+    private final List<CompletableFuture<Long>> futures;
+    private final CompletableFuture<Void> available;
+
+    private AppendResult(List<CompletableFuture<Long>> futures, CompletableFuture<Void> available) {
+      this.futures = futures;
+      this.available = available;
+    }
+
+    public static AppendResult accepted(List<CompletableFuture<Long>> futures) {
+      return new AppendResult(Objects.requireNonNull(futures, "futures"), null);
+    }
+
+    public static AppendResult retry(CompletableFuture<Void> available) {
+      return new AppendResult(null, Objects.requireNonNull(available, "available"));
+    }
+
+    public boolean isAccepted() {
+      return futures != null;
+    }
+
+    /** Futures covering the accepted entries, including matching entries whose writes are still pending. */
+    public List<CompletableFuture<Long>> getFutures() {
+      return Objects.requireNonNull(futures, "Entries have not been accepted");
+    }
+
+    /** An advisory notification: callers must retry and revalidate after it completes. */
+    public CompletableFuture<Void> getAvailableFuture() {
+      return Objects.requireNonNull(available, "Entries have already been accepted");
+    }
+  }
+
+  /**
+   * Attempt to accept entries and establish their persistence order. An accepted result makes the entries
+   * visible to subsequent log lookups before returning; its futures cover persistence, not just acceptance.
+   * A retry result has no log effects and supplies an advisory notification of submission capacity.
+   * Callers must serialize acceptance with protocol state changes and revalidate on every retry.
+   *
+   * The default preserves the existing append implementation, which may block during submission.
+   */
+  default AppendResult tryAppend(List<LogEntryProto> entries) {
+    return AppendResult.accepted(append(entries));
+  }
+
+  /**
+   * As {@link #tryAppend(List)}, invoking beforeAppend only after obtaining submission capacity and before
+   * the new entries' state-machine callbacks. This lets the caller update configuration as part of acceptance.
+   * The default uses the blocking append implementation so the callback cannot run on a retry attempt.
+   */
+  default AppendResult tryAppend(List<LogEntryProto> entries, Runnable beforeAppend) {
+    beforeAppend.run();
+    return AppendResult.accepted(append(entries));
+  }
 
   /** Does this log contains the given {@link TermIndex}? */
   default boolean contains(TermIndex ti) {
