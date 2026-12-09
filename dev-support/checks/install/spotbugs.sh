@@ -26,8 +26,16 @@ if [[ -z "${SPOTBUGS_VERSION:-}" ]]; then
 fi
 
 _install_spotbugs() {
+  local archive status=0
   echo "https://repo.maven.apache.org/maven2/com/github/spotbugs/spotbugs/${SPOTBUGS_VERSION}/spotbugs-${SPOTBUGS_VERSION}.tgz"
-  curl -LSs "https://repo.maven.apache.org/maven2/com/github/spotbugs/spotbugs/${SPOTBUGS_VERSION}/spotbugs-${SPOTBUGS_VERSION}.tgz" | tar -xz -f - || exit 1
+  archive="$(mktemp ./spotbugs-download.XXXXXX)" || return 1
+  curl --fail --location --silent --show-error --retry 5 --retry-delay 2 --output "$archive" \
+    "https://repo.maven.apache.org/maven2/com/github/spotbugs/spotbugs/${SPOTBUGS_VERSION}/spotbugs-${SPOTBUGS_VERSION}.tgz" || status=$?
+  if [[ "$status" -eq 0 ]]; then
+    tar -xz -f "$archive" || status=$?
+  fi
+  rm -f "$archive"
+  [[ "$status" -eq 0 ]] || return "$status"
   find "spotbugs-${SPOTBUGS_VERSION}"/bin -type f -print0 | xargs -0 --no-run-if-empty chmod +x
 }
 

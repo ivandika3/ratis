@@ -466,13 +466,15 @@ class SegmentedRaftLogWorker {
     task.startTimerOnEnqueue(raftLogMetrics.getEnqueuedTimer());
     final Append append = appending.get();
     if (append != null) {
-      synchronized (submissionLock) {
-        // Keep the normal path inline, allowing I/O to overlap callback execution for later entries.
-        if (pendingAppend != append || !append.tasks.isEmpty() || !queue.offer(task)) {
-          append.tasks.add(task);
+      try (UncheckedAutoCloseable ignored = raftLogMetrics.startQueuingDelayTimer()) {
+        synchronized (submissionLock) {
+          // Keep the normal path inline, allowing I/O to overlap callback execution for later entries.
+          if (pendingAppend != append || !append.tasks.isEmpty() || !queue.offer(task)) {
+            append.tasks.add(task);
+          }
         }
+        return task;
       }
-      return task;
     }
     try(UncheckedAutoCloseable ignored = raftLogMetrics.startQueuingDelayTimer()) {
       synchronized (submissionLock) {
