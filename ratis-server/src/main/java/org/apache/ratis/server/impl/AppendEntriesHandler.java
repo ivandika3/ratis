@@ -185,9 +185,9 @@ class AppendEntriesHandler {
         if (isHeartbeat) {
           persisted = CompletableFuture.completedFuture(null);
         } else {
-          final RaftLog.AppendResult append = state.getLog().tryAppend(entries, () -> {
+          final RaftLog.AppendResult append = state.getLog().tryAppend(entries, suffix -> {
             try {
-              state.updateConfiguration(entries);
+              state.updateConfiguration(suffix);
             } catch (IOException e) {
               throw new CompletionException(e);
             }

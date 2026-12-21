@@ -485,12 +485,7 @@ public final class SegmentedRaftLog extends RaftLogBase {
   }
 
   @Override
-  public AppendResult tryAppend(List<LogEntryProto> entries) {
-    return tryAppend(entries, () -> { });
-  }
-
-  @Override
-  public AppendResult tryAppend(List<LogEntryProto> entries, Runnable beforeAppend) {
+  public AppendResult tryAppend(List<LogEntryProto> entries, Consumer<List<LogEntryProto>> beforeAppend) {
     checkLogState();
     try (AutoCloseableLock ignored = writeLock()) {
       final CompletableFuture<Void> available = fileLogWorker.startAppend();
@@ -507,25 +502,18 @@ public final class SegmentedRaftLog extends RaftLogBase {
 
   @Override
   public List<CompletableFuture<Long>> appendImpl(List<LogEntryProto> entries) {
-    return appendImpl(entries, () -> { });
+    return appendImpl(entries, ignored -> { });
   }
 
   @Override
-  protected List<CompletableFuture<Long>> appendImpl(List<LogEntryProto> entries, Runnable beforeAppend) {
+  protected List<CompletableFuture<Long>> appendImpl(List<LogEntryProto> entries,
+      Consumer<List<LogEntryProto>> beforeAppend) {
     checkLogState();
     if (entries == null || entries.isEmpty()) {
       return Collections.emptyList();
     }
     try(AutoCloseableLock writeLock = writeLock()) {
-      // Check the committed prefix before conflict resolution invokes truncation callbacks.
-      for (LogEntryProto entry : entries) {
-        if (entry.getIndex() > getLastCommittedIndex()) {
-          break;
-        }
-        Preconditions.assertTrue(contains(TermIndex.valueOf(entry)),
-            "Cannot replace committed log entry: entry=%s, committedIndex=%s",
-            TermIndex.valueOf(entry), getLastCommittedIndex());
-      }
+      validateCommittedEntries(entries);
       final TruncateIndices ti = cache.computeTruncateIndices(server::notifyTruncatedLogEntry, entries);
       final long truncateIndex = ti.getTruncateIndex();
       final int index = ti.getArrayIndex();
@@ -544,7 +532,9 @@ public final class SegmentedRaftLog extends RaftLogBase {
           futures.add(pending);
         }
       }
-      beforeAppend.run();
+      if (index < entries.size()) {
+        beforeAppend.accept(entries.subList(index, entries.size()));
+      }
       for (int i = index; i < entries.size(); i++) {
         final LogEntryProto entry = entries.get(i);
         futures.add(appendEntry(entry, server.getTransactionContext(entry, true)));

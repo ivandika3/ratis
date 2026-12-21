@@ -52,6 +52,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
@@ -345,7 +346,7 @@ public class TestStaleAppendEntriesReply extends BaseTest {
         final RaftLog log = follower.getRaftLog();
         final List<LogEntryProto> entries = Arrays.asList(LogProtoUtils.toLogEntryProto(0, 1, 0),
             LogProtoUtils.toLogEntryProto(0, 1, 1), LogProtoUtils.toLogEntryProto(0, 1, 2));
-        final RaftLog.AppendResult accepted = CompletableFuture.supplyAsync(() -> log.tryAppend(entries))
+        final RaftLog.AppendResult accepted = CompletableFuture.supplyAsync(() -> tryAppend(log, entries))
             .get(5, TimeUnit.SECONDS);
         Assertions.assertTrue(accepted.isAccepted(), "Accepting a batch must not wait for the blocked disk queue");
         final CompletableFuture<Void> persisted = JavaUtils.allOf(accepted.getFutures());
@@ -354,13 +355,13 @@ public class TestStaleAppendEntriesReply extends BaseTest {
           Assertions.assertTrue(log.contains(TermIndex.valueOf(1, index)));
         }
         final List<LogEntryProto> following = Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 3));
-        final RaftLog.AppendResult retry = log.tryAppend(following);
+        final RaftLog.AppendResult retry = tryAppend(log, following);
         Assertions.assertFalse(retry.isAccepted(), "Only one batch may wait for disk submission capacity");
         Assertions.assertFalse(retry.getAvailableFuture().isDone());
         Assertions.assertEquals(3, log.getNextIndex(), "A retry result must not change the log");
         blocker.release.countDown();
         retry.getAvailableFuture().get(10, TimeUnit.SECONDS);
-        final RaftLog.AppendResult next = log.tryAppend(following);
+        final RaftLog.AppendResult next = tryAppend(log, following);
         Assertions.assertTrue(next.isAccepted());
         persisted.get(10, TimeUnit.SECONDS);
         JavaUtils.allOf(next.getFutures()).get(10, TimeUnit.SECONDS);
@@ -460,11 +461,12 @@ public class TestStaleAppendEntriesReply extends BaseTest {
         follower.start();
         Assertions.assertTrue(blocker.blocked.await(10, TimeUnit.SECONDS));
         final RaftLog log = follower.getRaftLog();
-        final RaftLog.AppendResult accepted = log.tryAppend(Arrays.asList(LogProtoUtils.toLogEntryProto(0, 1, 0),
+        final RaftLog.AppendResult accepted = tryAppend(log, Arrays.asList(LogProtoUtils.toLogEntryProto(0, 1, 0),
             LogProtoUtils.toLogEntryProto(0, 1, 1), LogProtoUtils.toLogEntryProto(0, 1, 2)));
         Assertions.assertTrue(accepted.isAccepted());
         final CompletableFuture<Void> persisted = JavaUtils.allOf(accepted.getFutures());
-        final RaftLog.AppendResult retry = log.tryAppend(Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 3)));
+        final RaftLog.AppendResult retry = tryAppend(log,
+            Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 3)));
         Assertions.assertFalse(retry.isAccepted());
         Assertions.assertFalse(persisted.isDone());
         Assertions.assertFalse(retry.getAvailableFuture().isDone());
@@ -504,7 +506,7 @@ public class TestStaleAppendEntriesReply extends BaseTest {
         follower.start();
         Assertions.assertTrue(blocker.blocked.await(10, TimeUnit.SECONDS));
         final RaftLog log = follower.getRaftLog();
-        final RaftLog.AppendResult accepted = log.tryAppend(Arrays.asList(LogProtoUtils.toLogEntryProto(0, 1, 0),
+        final RaftLog.AppendResult accepted = tryAppend(log, Arrays.asList(LogProtoUtils.toLogEntryProto(0, 1, 0),
             LogProtoUtils.toLogEntryProto(0, 1, 1), LogProtoUtils.toLogEntryProto(0, 1, 2),
             LogProtoUtils.toLogEntryProto(0, 1, 3)));
         Assertions.assertTrue(accepted.isAccepted());
@@ -520,7 +522,7 @@ public class TestStaleAppendEntriesReply extends BaseTest {
         blocker.release.countDown();
         persisted.get(10, TimeUnit.SECONDS);
         snapshot.get(10, TimeUnit.SECONDS);
-        final RaftLog.AppendResult following = log.tryAppend(
+        final RaftLog.AppendResult following = tryAppend(log,
             Collections.singletonList(LogProtoUtils.toLogEntryProto(1, 1, 4)));
         Assertions.assertTrue(following.isAccepted());
         JavaUtils.allOf(following.getFutures()).get(10, TimeUnit.SECONDS);
@@ -578,19 +580,20 @@ public class TestStaleAppendEntriesReply extends BaseTest {
             .setStateMachineEntry(StateMachineEntryProto.newBuilder()
                 .setStateMachineData(ByteString.copyFromUtf8("data"))).build();
         final RaftLog.AppendResult accepted = log.tryAppend(Arrays.asList(LogProtoUtils.toLogEntryProto(data, 1, 0),
-            LogProtoUtils.toLogEntryProto(0, 1, 1), LogProtoUtils.toLogEntryProto(0, 1, 2)), hooks::incrementAndGet);
+            LogProtoUtils.toLogEntryProto(0, 1, 1), LogProtoUtils.toLogEntryProto(0, 1, 2)),
+            suffix -> hooks.incrementAndGet());
         Assertions.assertTrue(accepted.isAccepted());
         Assertions.assertEquals(1, hooks.get());
         Assertions.assertEquals(Arrays.asList("start-0", "write-0"), callbacks);
         final List<LogEntryProto> entries = Collections.singletonList(LogProtoUtils.toLogEntryProto(data, 1, 3));
-        final RaftLog.AppendResult retry = log.tryAppend(entries, hooks::incrementAndGet);
+        final RaftLog.AppendResult retry = log.tryAppend(entries, suffix -> hooks.incrementAndGet());
         Assertions.assertFalse(retry.isAccepted());
         Assertions.assertEquals(1, hooks.get(), "A rejected capacity attempt must not run the hook");
         Assertions.assertEquals(Arrays.asList("start-0", "write-0"), callbacks);
         Assertions.assertFalse(log.contains(TermIndex.valueOf(1, 3)));
         blocker.release.countDown();
         retry.getAvailableFuture().get(10, TimeUnit.SECONDS);
-        final RaftLog.AppendResult following = log.tryAppend(entries, hooks::incrementAndGet);
+        final RaftLog.AppendResult following = log.tryAppend(entries, suffix -> hooks.incrementAndGet());
         Assertions.assertTrue(following.isAccepted());
         Assertions.assertEquals(2, hooks.get());
         Assertions.assertEquals(Arrays.asList("start-0", "write-0", "start-3", "write-3"), callbacks);
@@ -602,6 +605,40 @@ public class TestStaleAppendEntriesReply extends BaseTest {
     } finally {
       blocker.release.countDown();
       CodeInjectionForTesting.remove(injection);
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+  @Timeout(30)
+  public void duplicateAppendPreservesLaterConfiguration(boolean compose, boolean memory) throws Exception {
+    final RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(),
+        Arrays.asList(peer(LEADER), peer(FOLLOWER), peer(CANDIDATE)));
+    final File volume = new File(getTestDir(), "duplicate-configuration-" + compose + "-" + memory);
+    FileUtils.deleteFully(volume);
+    try (MetadataGateServer follower = newServer(group, volume, compose,
+        properties -> RaftServerConfigKeys.Log.setUseMemory(properties, memory))) {
+      follower.start();
+      Assertions.assertEquals(AppendResult.SUCCESS, follower.appendEntries(appendEntries(group, 1, 0, 0)).getResult());
+      final AppendEntriesRequestProto first = appendEntries(group, 1, 1, 1, TermIndex.valueOf(1, 0));
+      final AppendEntriesRequestProto both = first.toBuilder()
+          .addEntries(LogProtoUtils.toLogEntryProto(follower.getState().getRaftConf(), 1L, 2)).build();
+      Assertions.assertEquals(AppendResult.SUCCESS, follower.appendEntries(both).getResult());
+      Assertions.assertEquals(2, follower.getState().getRaftConf().getLogEntryIndex());
+
+      final AppendEntriesRequestProto duplicate = first.toBuilder()
+          .setServerRequest(first.getServerRequest().toBuilder().setCallId(2)).build();
+      Assertions.assertEquals(AppendResult.SUCCESS, follower.appendEntries(duplicate).getResult());
+      Assertions.assertTrue(follower.getRaftLog().contains(TermIndex.valueOf(1, 2)));
+      Assertions.assertEquals(2, follower.getState().getRaftConf().getLogEntryIndex());
+
+      // A real conflict following a matching prefix must still remove the replaced configuration.
+      final AppendEntriesRequestProto conflict = first.toBuilder().setLeaderTerm(2)
+          .setServerRequest(first.getServerRequest().toBuilder().setCallId(3))
+          .addEntries(LogProtoUtils.toLogEntryProto(0, 2, 2)).build();
+      Assertions.assertEquals(AppendResult.SUCCESS, follower.appendEntries(conflict).getResult());
+      Assertions.assertTrue(follower.getRaftLog().contains(TermIndex.valueOf(2, 2)));
+      Assertions.assertEquals(RaftLog.INVALID_LOG_INDEX, follower.getState().getRaftConf().getLogEntryIndex());
     }
   }
 
@@ -678,19 +715,18 @@ public class TestStaleAppendEntriesReply extends BaseTest {
       try {
         follower.start();
         final RaftLog log = follower.getRaftLog();
-        final RaftLog.AppendResult first = log.tryAppend(Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 0)));
-        final RaftLog.AppendResult following = log.tryAppend(
+        final List<CompletableFuture<Long>> first = log.append(
+            Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 0)));
+        final List<CompletableFuture<Long>> following = log.append(
             Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 1)));
-        Assertions.assertTrue(first.isAccepted());
-        Assertions.assertTrue(following.isAccepted());
         // The worker has finished the first WriteLog task before invoking the following entry's flush.
         Assertions.assertTrue(followingFlush.await(10, TimeUnit.SECONDS));
-        final CompletableFuture<Void> firstPersisted = JavaUtils.allOf(first.getFutures());
+        final CompletableFuture<Void> firstPersisted = JavaUtils.allOf(first);
         Assertions.assertFalse(firstPersisted.isDone(), "Index zero must not complete before its async flush");
         Assertions.assertEquals(-1, log.getFlushIndex());
         flush.complete(null);
         firstPersisted.get(10, TimeUnit.SECONDS);
-        JavaUtils.allOf(following.getFutures()).get(10, TimeUnit.SECONDS);
+        JavaUtils.allOf(following).get(10, TimeUnit.SECONDS);
         Assertions.assertEquals(1, log.getFlushIndex());
       } finally {
         flush.complete(null);
@@ -737,33 +773,30 @@ public class TestStaleAppendEntriesReply extends BaseTest {
       try {
         follower.start();
         final RaftLog log = follower.getRaftLog();
-        final RaftLog.AppendResult initial = log.tryAppend(
+        final List<CompletableFuture<Long>> initial = log.append(
             Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 0)));
-        Assertions.assertTrue(initial.isAccepted());
-        JavaUtils.allOf(initial.getFutures()).get(10, TimeUnit.SECONDS);
-        final RaftLog.AppendResult old = log.tryAppend(Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 1)));
-        Assertions.assertTrue(old.isAccepted());
-        final CompletableFuture<Void> oldPersisted = JavaUtils.allOf(old.getFutures());
+        JavaUtils.allOf(initial).get(10, TimeUnit.SECONDS);
+        final List<CompletableFuture<Long>> old = log.append(
+            Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 1)));
+        final CompletableFuture<Void> oldPersisted = JavaUtils.allOf(old);
         Assertions.assertTrue(oldFlushing.await(10, TimeUnit.SECONDS));
         Assertions.assertFalse(oldPersisted.isDone());
-        final RaftLog.AppendResult replacement = log.tryAppend(
+        final List<CompletableFuture<Long>> replacement = log.append(
             Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 2, 1)));
-        final RaftLog.AppendResult following = log.tryAppend(
+        final List<CompletableFuture<Long>> following = log.append(
             Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 2, 2)));
-        Assertions.assertTrue(replacement.isAccepted());
-        Assertions.assertTrue(following.isAccepted());
         oldFlush.complete(null);
         oldPersisted.get(10, TimeUnit.SECONDS);
         Assertions.assertTrue(replacementFlushing.await(10, TimeUnit.SECONDS));
         // This callback proves the replacement's WriteLog.done() has run while its own flush remains gated.
         Assertions.assertTrue(followingFlushing.await(10, TimeUnit.SECONDS));
-        final CompletableFuture<Void> replacementPersisted = JavaUtils.allOf(replacement.getFutures());
+        final CompletableFuture<Void> replacementPersisted = JavaUtils.allOf(replacement);
         Assertions.assertFalse(replacementPersisted.isDone(),
             "An old-generation flush must not make the replacement at the same index durable");
         Assertions.assertFalse(replacementFlush.isDone());
         replacementFlush.complete(null);
         replacementPersisted.get(10, TimeUnit.SECONDS);
-        JavaUtils.allOf(following.getFutures()).get(10, TimeUnit.SECONDS);
+        JavaUtils.allOf(following).get(10, TimeUnit.SECONDS);
         Assertions.assertTrue(log.contains(TermIndex.valueOf(2, 1)));
         Assertions.assertTrue(log.contains(TermIndex.valueOf(2, 2)));
         Assertions.assertEquals(2, log.getFlushIndex());
@@ -816,33 +849,29 @@ public class TestStaleAppendEntriesReply extends BaseTest {
       try {
         follower.start();
         final RaftLog log = follower.getRaftLog();
-        final RaftLog.AppendResult initial = log.tryAppend(
+        final List<CompletableFuture<Long>> initial = log.append(
             Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 0)));
-        Assertions.assertTrue(initial.isAccepted());
-        JavaUtils.allOf(initial.getFutures()).get(10, TimeUnit.SECONDS);
-        final RaftLog.AppendResult earlier = log.tryAppend(
+        JavaUtils.allOf(initial).get(10, TimeUnit.SECONDS);
+        final List<CompletableFuture<Long>> earlier = log.append(
             Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 1)));
-        Assertions.assertTrue(earlier.isAccepted());
         Assertions.assertTrue(earlierFlushing.await(10, TimeUnit.SECONDS));
-        final RaftLog.AppendResult later = log.tryAppend(
+        final List<CompletableFuture<Long>> later = log.append(
             Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 2)));
-        Assertions.assertTrue(later.isAccepted());
         Assertions.assertTrue(laterFlushing.await(10, TimeUnit.SECONDS));
         laterFlush.complete(null);
-        final RaftLog.AppendResult following = log.tryAppend(
+        final List<CompletableFuture<Long>> following = log.append(
             Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 3)));
-        Assertions.assertTrue(following.isAccepted());
         // The single flush executor reaches this force only after completing the earlier file-force callbacks.
         Assertions.assertTrue(followingForce.await(10, TimeUnit.SECONDS));
         Assertions.assertFalse(earlierFlush.isDone());
-        Assertions.assertFalse(JavaUtils.allOf(earlier.getFutures()).isDone());
-        Assertions.assertFalse(JavaUtils.allOf(later.getFutures()).isDone(),
+        Assertions.assertFalse(JavaUtils.allOf(earlier).isDone());
+        Assertions.assertFalse(JavaUtils.allOf(later).isDone(),
             "Completing a later flush must not acknowledge entries whose earlier flush is still pending");
         Assertions.assertEquals(0, log.getFlushIndex());
         earlierFlush.complete(null);
-        JavaUtils.allOf(earlier.getFutures()).get(10, TimeUnit.SECONDS);
-        JavaUtils.allOf(later.getFutures()).get(10, TimeUnit.SECONDS);
-        JavaUtils.allOf(following.getFutures()).get(10, TimeUnit.SECONDS);
+        JavaUtils.allOf(earlier).get(10, TimeUnit.SECONDS);
+        JavaUtils.allOf(later).get(10, TimeUnit.SECONDS);
+        JavaUtils.allOf(following).get(10, TimeUnit.SECONDS);
         Assertions.assertEquals(3, log.getFlushIndex());
       } finally {
         earlierFlush.complete(null);
@@ -864,7 +893,6 @@ public class TestStaleAppendEntriesReply extends BaseTest {
     final File volume = new File(getTestDir(), "heartbeat-old-flush-index-" + compose);
     FileUtils.deleteFully(volume);
     final DiskBlocker blocker = new DiskBlocker();
-    final CountDownLatch replacementAccepted = new CountDownLatch(1);
     final String injection = "BufferedWriteChannel.fileChannelForce";
     try (MetadataGateServer follower = newServer(group, volume, compose, properties -> {
       RaftServerConfigKeys.Log.setAsyncFlushEnabled(properties, false);
@@ -883,21 +911,18 @@ public class TestStaleAppendEntriesReply extends BaseTest {
           blocker.execute(localId, remoteId, args);
           return false;
         });
-        final RaftLog.AppendResult marker = log.tryAppend(
+        final List<CompletableFuture<Long>> marker = log.append(
             Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 3)));
-        Assertions.assertTrue(marker.isAccepted());
         Assertions.assertTrue(blocker.blocked.await(10, TimeUnit.SECONDS), "The marker did not block the disk worker");
-        CodeInjectionForTesting.put(RaftServerImpl.LOG_SYNC, (localId, remoteId, args) -> {
-          replacementAccepted.countDown();
-          return true;
-        });
         final AppendEntriesRequestProto replacement = appendEntries(group, 2, 1, 1, TermIndex.valueOf(1, 0))
             .toBuilder().addEntries(LogProtoUtils.toLogEntryProto(0, 2, 2)).build();
         final CompletableFuture<AppendEntriesReplyProto> replacementReply = follower.appendEntriesAsync(replacement);
-        Assertions.assertTrue(replacementAccepted.await(10, TimeUnit.SECONDS));
+        JavaUtils.attemptUntilTrue(() -> log.contains(TermIndex.valueOf(2, 2)), 1000,
+            TimeDuration.valueOf(10, TimeUnit.MILLISECONDS), "replacement visible in the log", null);
         Assertions.assertTrue(log.contains(TermIndex.valueOf(2, 1)));
         Assertions.assertTrue(log.contains(TermIndex.valueOf(2, 2)));
-        Assertions.assertFalse(replacementReply.isDone(), "The replacement cannot be durable while the worker is blocked");
+        Assertions.assertFalse(replacementReply.isDone(),
+            "The replacement cannot be durable while the worker is blocked");
         final AppendEntriesRequestProto heartbeat = appendEntries(group, 2, 2, 3, TermIndex.valueOf(2, 2))
             .toBuilder().clearEntries().setLeaderCommit(2).build();
         Assertions.assertEquals(AppendResult.SUCCESS,
@@ -906,7 +931,7 @@ public class TestStaleAppendEntriesReply extends BaseTest {
             "A heartbeat must not use the old suffix's flush index to commit its unpersisted replacement");
         blocker.release.countDown();
         Assertions.assertEquals(AppendResult.SUCCESS, replacementReply.get(10, TimeUnit.SECONDS).getResult());
-        JavaUtils.allOf(marker.getFutures()).handle((ignored, failure) -> null).get(10, TimeUnit.SECONDS);
+        JavaUtils.allOf(marker).handle((ignored, failure) -> null).get(10, TimeUnit.SECONDS);
         Assertions.assertTrue(log.getFlushIndex() >= 2);
         Assertions.assertEquals(AppendResult.SUCCESS, follower.appendEntries(heartbeat.toBuilder()
             .setServerRequest(heartbeat.getServerRequest().toBuilder().setCallId(3)).build()).getResult());
@@ -917,7 +942,6 @@ public class TestStaleAppendEntriesReply extends BaseTest {
       } finally {
         blocker.release.countDown();
         CodeInjectionForTesting.remove(injection);
-        CodeInjectionForTesting.remove(RaftServerImpl.LOG_SYNC);
       }
     }
   }
@@ -952,29 +976,26 @@ public class TestStaleAppendEntriesReply extends BaseTest {
       try {
         follower.start();
         final RaftLog log = follower.getRaftLog();
-        final RaftLog.AppendResult initial = log.tryAppend(Arrays.asList(LogProtoUtils.toLogEntryProto(0, 1, 0),
+        final List<CompletableFuture<Long>> initial = log.append(Arrays.asList(LogProtoUtils.toLogEntryProto(0, 1, 0),
             LogProtoUtils.toLogEntryProto(0, 1, 1), LogProtoUtils.toLogEntryProto(0, 1, 2)));
-        Assertions.assertTrue(initial.isAccepted());
-        JavaUtils.allOf(initial.getFutures()).get(10, TimeUnit.SECONDS);
+        JavaUtils.allOf(initial).get(10, TimeUnit.SECONDS);
         Assertions.assertEquals(2, log.getFlushIndex());
         log.truncate(0).get(10, TimeUnit.SECONDS);
         Assertions.assertEquals(-1, log.getFlushIndex(),
             "Deleting all segments must not publish the deleted segment's old end index as durable");
         Assertions.assertEquals(0, log.getNextIndex());
         replacing.set(true);
-        final RaftLog.AppendResult replacement = log.tryAppend(
+        final List<CompletableFuture<Long>> replacement = log.append(
             Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 2, 0)));
-        final RaftLog.AppendResult following = log.tryAppend(
+        final List<CompletableFuture<Long>> following = log.append(
             Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 2, 1)));
-        Assertions.assertTrue(replacement.isAccepted());
-        Assertions.assertTrue(following.isAccepted());
         Assertions.assertTrue(followingFlushing.await(10, TimeUnit.SECONDS));
-        final CompletableFuture<Void> persisted = JavaUtils.allOf(replacement.getFutures());
+        final CompletableFuture<Void> persisted = JavaUtils.allOf(replacement);
         Assertions.assertFalse(persisted.isDone(), "The replacement at index zero must wait for its own flush");
         Assertions.assertEquals(-1, log.getFlushIndex());
         replacementFlush.complete(null);
         persisted.get(10, TimeUnit.SECONDS);
-        JavaUtils.allOf(following.getFutures()).get(10, TimeUnit.SECONDS);
+        JavaUtils.allOf(following).get(10, TimeUnit.SECONDS);
         Assertions.assertEquals(1, log.getFlushIndex());
         Assertions.assertTrue(log.contains(TermIndex.valueOf(2, 0)));
         Assertions.assertTrue(log.contains(TermIndex.valueOf(2, 1)));
@@ -1011,15 +1032,13 @@ public class TestStaleAppendEntriesReply extends BaseTest {
       try {
         follower.start();
         final RaftLog log = follower.getRaftLog();
-        final RaftLog.AppendResult initial = log.tryAppend(
+        final List<CompletableFuture<Long>> initial = log.append(
             Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 0)));
-        Assertions.assertTrue(initial.isAccepted());
-        JavaUtils.allOf(initial.getFutures()).get(10, TimeUnit.SECONDS);
-        final RaftLog.AppendResult pending = log.tryAppend(
+        JavaUtils.allOf(initial).get(10, TimeUnit.SECONDS);
+        final List<CompletableFuture<Long>> pending = log.append(
             Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 1)));
-        Assertions.assertTrue(pending.isAccepted());
         Assertions.assertTrue(flushing.await(10, TimeUnit.SECONDS));
-        final CompletableFuture<Void> persisted = JavaUtils.allOf(pending.getFutures());
+        final CompletableFuture<Void> persisted = JavaUtils.allOf(pending);
         Assertions.assertFalse(persisted.isDone());
         log.truncate(2).get(5, TimeUnit.SECONDS);
         Assertions.assertEquals(2, log.getNextIndex(), "Truncating beyond the log must preserve its entries");
@@ -1029,15 +1048,18 @@ public class TestStaleAppendEntriesReply extends BaseTest {
         persisted.get(10, TimeUnit.SECONDS);
         Assertions.assertEquals(1, log.getFlushIndex(),
             "A no-op truncation must not detach the pending entry from durable-prefix advancement");
-        final RaftLog.AppendResult following = log.tryAppend(
+        final List<CompletableFuture<Long>> following = log.append(
             Collections.singletonList(LogProtoUtils.toLogEntryProto(0, 1, 2)));
-        Assertions.assertTrue(following.isAccepted());
-        JavaUtils.allOf(following.getFutures()).get(10, TimeUnit.SECONDS);
+        JavaUtils.allOf(following).get(10, TimeUnit.SECONDS);
         Assertions.assertEquals(2, log.getFlushIndex());
       } finally {
         flush.complete(null);
       }
     }
+  }
+
+  private static RaftLog.AppendResult tryAppend(RaftLog log, List<LogEntryProto> entries) {
+    return log.tryAppend(entries, ignored -> { });
   }
 
   /** Hold all disk work so accepted log entries remain unflushed. */

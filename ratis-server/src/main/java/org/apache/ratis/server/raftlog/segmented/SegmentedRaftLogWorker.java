@@ -46,9 +46,11 @@ import org.slf4j.LoggerFactory;
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Path;
-import java.util.LinkedList;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -56,6 +58,7 @@ import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -159,20 +162,9 @@ class SegmentedRaftLogWorker {
    * The task queue accessed by rpc handler threads and the io worker thread.
    */
   private final DataBlockingQueue<Task> queue;
-  /** At most one accepted append may be waiting to finish submitting its tasks to the bounded disk queue. */
-  private static final class Append {
-    private final List<Task> tasks = new ArrayList<>();
-    private final CompletableFuture<Void> submitted = new CompletableFuture<>();
-    private int next;
-    private Append following;
-    private boolean ready;
-    private boolean scheduled;
-  }
-
-  private final Object submissionLock = new Object();
-  private final ThreadLocal<Append> appending = new ThreadLocal<>();
-  private volatile Append pendingAppend;
-  private final ExecutorService appendExecutor;
+  private final PendingTasks pendingTasks = new PendingTasks();
+  /** Set only by producers under the log write lock, including snapshot installation. */
+  private boolean appending;
   private final WriteLogTasks writeTasks = new WriteLogTasks();
   private volatile boolean running = true;
   private final ExecutorService workerThreadExecutor;
@@ -206,6 +198,7 @@ class SegmentedRaftLogWorker {
   private final boolean asyncFlush;
   private final boolean unsafeFlush;
   private final ExecutorService flushExecutor;
+  private final AtomicBoolean closeScheduled = new AtomicBoolean();
   private CompletableFuture<Void> flushFuture = CompletableFuture.completedFuture(null);
 
   private final StateMachineDataPolicy stateMachineDataPolicy;
@@ -233,7 +226,6 @@ class SegmentedRaftLogWorker {
     this.stateMachineDataPolicy = new StateMachineDataPolicy(properties, metricRegistry);
 
     this.workerThreadExecutor = ConcurrentUtils.newSingleThreadExecutor(name);
-    this.appendExecutor = ConcurrentUtils.newSingleThreadExecutor(name + "-append");
 
     // Server Id can be null in unit tests
     metricRegistry.addDataQueueSizeGauge(queue::getNumElements);
@@ -275,8 +267,7 @@ class SegmentedRaftLogWorker {
 
   void close() {
     this.running = false;
-    failPendingTasks(new RaftLogIOException(name + " is closed"));
-    appendExecutor.shutdown();
+    pendingTasks.fail(new RaftLogIOException(name + " is closed"));
     // Wake up the worker if it is waiting on an empty queue.  If the queue is full,
     // the worker is not waiting and will observe running == false after its current task.
     queue.offer(WAKE_UP_TASK);
@@ -312,22 +303,85 @@ class SegmentedRaftLogWorker {
     }).getFuture();
   }
 
-  /** Snapshot control tasks follow any accepted append; they must never clear or overtake its writes. */
-  void startSnapshot() {
-    synchronized (submissionLock) {
-      Preconditions.assertTrue(running, "The log worker is closed");
-      final Append append = new Append();
-      if (pendingAppend == null) {
-        pendingAppend = append;
-      } else {
-        Append tail = pendingAppend;
-        while (tail.following != null) {
-          tail = tail.following;
-        }
-        tail.following = append;
+  /**
+   * Overflow from one accepted append and any following snapshot controls. Producers hold the log write lock.
+   * Only the disk worker moves staged tasks into the physical queue, immediately after freeing space.
+   */
+  private final class PendingTasks {
+    private final Queue<Task> tasks = new ArrayDeque<>();
+    private CompletableFuture<Void> available;
+
+    synchronized CompletableFuture<Void> getAvailableFuture() {
+      if (!running) {
+        return JavaUtils.completeExceptionally(new RaftLogIOException(name + " is closed"));
       }
-      appending.set(append);
+      return available == null ? null : available.thenApply(v -> null);
     }
+
+    synchronized void submit(Task task) {
+      if (tasks.isEmpty() && queue.offer(task)) {
+        return;
+      }
+      // A staged task must fit in an empty queue, otherwise no dequeue can ever unblock it.
+      Preconditions.assertTrue(queue.getByteLimit() <= 0 || task.getSerializedSize() <= queue.getByteLimit(),
+          "Task size %s exceeds queue byte limit %s", task.getSerializedSize(), queue.getByteLimit());
+      if (tasks.isEmpty()) {
+        available = new CompletableFuture<>();
+      }
+      tasks.add(task);
+    }
+
+    void drain() {
+      final CompletableFuture<Void> submitted;
+      synchronized (this) {
+        if (tasks.isEmpty() || !running) {
+          return;
+        }
+        while (!tasks.isEmpty()) {
+          if (!queue.offer(tasks.element())) {
+            return;
+          }
+          tasks.remove();
+        }
+        submitted = available;
+        available = null;
+        notifyAll();
+      }
+      submitted.complete(null);
+    }
+
+    synchronized void awaitSubmission() throws InterruptedException {
+      while (running && !tasks.isEmpty()) {
+        wait();
+      }
+    }
+
+    void fail(RaftLogIOException exception) {
+      final List<Task> failed = new ArrayList<>();
+      final CompletableFuture<Void> waiting;
+      synchronized (this) {
+        for (Task task; (task = queue.poll()) != null;) {
+          if (task != WAKE_UP_TASK) {
+            failed.add(task);
+          }
+        }
+        failed.addAll(tasks);
+        tasks.clear();
+        waiting = available;
+        available = null;
+        notifyAll();
+      }
+      if (waiting != null) {
+        waiting.completeExceptionally(exception);
+      }
+      failed.forEach(task -> task.failed(exception));
+    }
+  }
+
+  /** Snapshot control tasks follow any accepted append, even while its tasks are still staged. */
+  void startSnapshot() {
+    Preconditions.assertTrue(running, "The log worker is closed");
+    appending = true;
   }
 
   @Override
@@ -335,159 +389,36 @@ class SegmentedRaftLogWorker {
     return name;
   }
 
-  /** Reserve the single append-submission slot without waiting. A non-null future means retry later. */
+  /** A non-null future means retry after the preceding tasks have reached the disk queue. */
   CompletableFuture<Void> startAppend() {
-    synchronized (submissionLock) {
-      if (!running) {
-        return JavaUtils.completeExceptionally(new RaftLogIOException(name + " is closed"));
-      }
-      if (pendingAppend != null) {
-        return pendingAppend.submitted.thenApply(v -> null);
-      }
-      final Append append = new Append();
-      pendingAppend = append;
-      appending.set(append);
-      return null;
+    final CompletableFuture<Void> available = pendingTasks.getAvailableFuture();
+    if (available == null) {
+      appending = true;
     }
+    return available;
   }
 
-  /** Publish accepted tasks in order, without waiting for disk capacity on the calling thread. */
   void endAppend() {
-    final Append append = Objects.requireNonNull(appending.get(), "No append is being submitted");
-    appending.remove();
-    boolean submitted = false;
-    Append following = null;
-    try {
-      synchronized (submissionLock) {
-        append.ready = true;
-        submissionLock.notifyAll();
-        if (pendingAppend != append) {
-          return;
-        }
-        if (offerAppend(append)) {
-          pendingAppend = append.following;
-          submissionLock.notifyAll();
-          submitted = true;
-          following = scheduleNext();
-        } else {
-          append.scheduled = true;
-          appendExecutor.execute(() -> submitAppend(append));
-        }
-      }
-    } catch (RuntimeException e) {
-      failPendingTasks(new RaftLogIOException("Failed to submit append", e));
-      throw e;
-    }
-    if (submitted) {
-      append.submitted.complete(null);
-    }
-    if (following != null) {
-      final Append next = following;
-      appendExecutor.execute(() -> submitAppend(next));
-    }
+    appending = false;
   }
 
-  /** Called with submissionLock held. */
-  private Append scheduleNext() {
-    if (pendingAppend == null || !pendingAppend.ready || pendingAppend.scheduled) {
-      return null;
-    }
-    pendingAppend.scheduled = true;
-    return pendingAppend;
-  }
-
-  /** Called with submissionLock held. Tasks retain their order even when only part of a batch fits. */
-  private boolean offerAppend(Append append) {
-    while (append.next < append.tasks.size()) {
-      if (!queue.offer(append.tasks.get(append.next))) {
-        return false;
-      }
-      append.next++;
-    }
-    return true;
-  }
-
-  private void submitAppend(Append first) {
-    try {
-      for (Append append = first; append != null;) {
-        boolean submitted = false;
-        final Append following;
-        synchronized (submissionLock) {
-          while (running && pendingAppend == append) {
-            if (offerAppend(append)) {
-              pendingAppend = append.following;
-              submissionLock.notifyAll();
-              submitted = true;
-              break;
-            }
-            submissionLock.wait();
-          }
-          following = submitted? scheduleNext() : null;
-        }
-        if (submitted) {
-          append.submitted.complete(null);
-        }
-        append = following;
-      }
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      failPendingTasks(new RaftLogIOException("Interrupted while submitting append", e));
-    } catch (RuntimeException e) {
-      failPendingTasks(new RaftLogIOException("Failed to submit append", e));
-      Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
-    }
-  }
-
-  private void failPendingTasks(RaftLogIOException exception) {
-    final List<Task> failed = new ArrayList<>();
-    final List<Append> appends = new ArrayList<>();
-    synchronized (submissionLock) {
-      for (Append append = pendingAppend; append != null; append = append.following) {
-        failed.addAll(append.tasks.subList(append.next, append.tasks.size()));
-        appends.add(append);
-      }
-      pendingAppend = null;
-      for (Task task; (task = queue.poll()) != null;) {
-        if (task != WAKE_UP_TASK) {
-          failed.add(task);
-        }
-      }
-      submissionLock.notifyAll();
-    }
-    failed.forEach(task -> task.failed(exception));
-    appends.forEach(append -> append.submitted.completeExceptionally(exception));
-  }
-
-  /**
-   * This is protected by the RaftServer and RaftLog's lock.
-   */
+  /** All producers hold the log write lock. */
   private Task addIOTask(Task task) {
     LOG.debug("{} adds IO task {}", name, task);
     task.startTimerOnEnqueue(raftLogMetrics.getEnqueuedTimer());
-    final Append append = appending.get();
-    if (append != null) {
+    if (appending) {
       try (UncheckedAutoCloseable ignored = raftLogMetrics.startQueuingDelayTimer()) {
-        synchronized (submissionLock) {
-          // Keep the normal path inline, allowing I/O to overlap callback execution for later entries.
-          if (pendingAppend != append || !append.tasks.isEmpty() || !queue.offer(task)) {
-            append.tasks.add(task);
-          }
-        }
+        pendingTasks.submit(task);
         return task;
       }
     }
-    try(UncheckedAutoCloseable ignored = raftLogMetrics.startQueuingDelayTimer()) {
-      synchronized (submissionLock) {
-        // Legacy synchronous producers must not overtake an append that is still being submitted.
-        while (running && pendingAppend != null) {
-          submissionLock.wait();
-        }
-        if (!running) {
-          task.failed(new RaftLogIOException(name + " is closed"));
-          return task;
-        }
+    try (UncheckedAutoCloseable ignored = raftLogMetrics.startQueuingDelayTimer()) {
+      pendingTasks.awaitSubmission();
+      if (!running) {
+        task.failed(new RaftLogIOException(name + " is closed"));
+        return task;
       }
-      // Existing synchronous producers already serialize through the log; never block under submissionLock.
+      // Legacy producers wait without holding the pending task monitor.
       for(; !queue.offer(task, ONE_SECOND); ) {
         Preconditions.assertTrue(isAlive(), "the worker thread is not alive");
       }
@@ -516,12 +447,8 @@ class SegmentedRaftLogWorker {
     while (running) {
       try {
         Task task = queue.poll(ONE_SECOND);
-        if (pendingAppend != null) {
-          synchronized (submissionLock) {
-            submissionLock.notifyAll();
-          }
-        }
         if (task != null) {
+          pendingTasks.drain();
           if (task == WAKE_UP_TASK) {
             return;
           }
@@ -535,19 +462,23 @@ class SegmentedRaftLogWorker {
               }
             }
           } catch (IOException e) {
-            if (task.getEndIndex() < lastWrittenIndex) {
+            // A partial truncate targets an older index by definition. Its failure must never clear the flush limit.
+            if (task instanceof TruncateLog) {
+              closeOnFailure(e);
+            } else if (logIOException == null && task.getEndIndex() < lastWrittenIndex) {
               LOG.info("Ignore IOException when handling task " + task
                   + " which is smaller than the lastWrittenIndex."
                   + " There should be a snapshot installed.", e);
-            } else {
-              task.failed(e);
-              if (logIOException == null) {
-                logIOException = new RaftLogIOException("Log already failed"
-                    + " at index " + task.getEndIndex()
-                    + " for task " + task, e);
-              }
+              task.done();
               continue;
             }
+            task.failed(e);
+            if (logIOException == null) {
+              logIOException = new RaftLogIOException("Log already failed"
+                  + " at index " + task.getEndIndex()
+                  + " for task " + task, e);
+            }
+            continue;
           }
           task.done();
         }
@@ -631,15 +562,21 @@ class SegmentedRaftLogWorker {
           if (e == null) {
             updateFlushedIndexIncreasingly(scheduledFlushIndex);
           } else {
-            LOG.error("{} Failed asyncFlush", this, e);
-            // The worker may be waiting for this callback before truncating or closing a segment.
-            Optional.ofNullable(server).ifPresent(s -> Daemon.newBuilder()
-                .setName(name + "-close")
-                .setThreadGroup(s.getThreadGroup())
-                .setRunnable(s::close)
-                .build().start());
+            closeOnFailure(e);
           }
         });
+  }
+
+  private void closeOnFailure(Throwable failure) {
+    // A failed flush propagates through all later callbacks. The worker itself may be waiting for this chain.
+    if (closeScheduled.compareAndSet(false, true)) {
+      LOG.error("{}: closing after log failure", this, failure);
+      Optional.ofNullable(server).ifPresent(s -> Daemon.newBuilder()
+          .setName(name + "-close")
+          .setThreadGroup(s.getThreadGroup())
+          .setRunnable(s::close)
+          .build().start());
+    }
   }
 
   private void flushOutStream() throws IOException {
@@ -913,8 +850,6 @@ class SegmentedRaftLogWorker {
         long minStart = segments.getToDelete()[0].getStartIndex();
         for (SegmentFileInfo del : segments.getToDelete()) {
           final File delFile = del.getFile(storage);
-          Preconditions.assertTrue(delFile.exists(),
-              "File %s to be deleted does not exist", delFile);
           final Path deleted = FileUtils.deleteFile(delFile);
           LOG.info("{}: Deleted RaftLog segment for {}: path={}", name, segments.getReason(), deleted);
           minStart = Math.min(minStart, del.getStartIndex());
@@ -926,14 +861,13 @@ class SegmentedRaftLogWorker {
 
       if (segments.getToTruncate() != null) {
         final File fileToTruncate = segments.getToTruncate().getFile(storage);
-        Preconditions.assertTrue(fileToTruncate.exists(),
-            "File %s to be truncated does not exist", fileToTruncate);
         FileUtils.truncateFile(fileToTruncate, segments.getToTruncate().getTargetLength());
 
         // rename the file
         final File dstFile = segments.getToTruncate().getNewFile(storage);
-        Preconditions.assertTrue(!dstFile.exists(),
-            "Truncated file %s already exists ", dstFile);
+        if (dstFile.exists()) {
+          throw new FileAlreadyExistsException(dstFile.toString());
+        }
         FileUtils.move(fileToTruncate, dstFile);
         LOG.info("{}: Truncated log file {} to length {} and moved it to {}", name,
             fileToTruncate, segments.getToTruncate().getTargetLength(), dstFile);

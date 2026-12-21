@@ -27,8 +27,8 @@ import org.slf4j.LoggerFactory;
 
 import java.io.Closeable;
 import java.io.IOException;
-import java.util.Objects;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
@@ -86,19 +86,18 @@ public interface RaftLog extends RaftLogSequentialOps, Closeable {
    * A retry result has no log effects and supplies an advisory notification of submission capacity.
    * Callers must serialize acceptance with protocol state changes and revalidate on every retry.
    *
+   * After obtaining capacity, invoke beforeAppend only for the new or conflicting suffix, before its
+   * state-machine callbacks. A duplicate with no new entries leaves the configuration unchanged.
    * The default preserves the existing append implementation, which may block during submission.
    */
-  default AppendResult tryAppend(List<LogEntryProto> entries) {
-    return AppendResult.accepted(append(entries));
-  }
-
-  /**
-   * As {@link #tryAppend(List)}, invoking beforeAppend only after obtaining submission capacity and before
-   * the new entries' state-machine callbacks. This lets the caller update configuration as part of acceptance.
-   * The default uses the blocking append implementation so the callback cannot run on a retry attempt.
-   */
-  default AppendResult tryAppend(List<LogEntryProto> entries, Runnable beforeAppend) {
-    beforeAppend.run();
+  default AppendResult tryAppend(List<LogEntryProto> entries, Consumer<List<LogEntryProto>> beforeAppend) {
+    int index = 0;
+    while (index < entries.size() && contains(TermIndex.valueOf(entries.get(index)))) {
+      index++;
+    }
+    if (index < entries.size()) {
+      beforeAppend.accept(entries.subList(index, entries.size()));
+    }
     return AppendResult.accepted(append(entries));
   }
 

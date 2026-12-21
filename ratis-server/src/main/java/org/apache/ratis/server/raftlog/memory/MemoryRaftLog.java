@@ -35,6 +35,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /**
@@ -184,24 +185,18 @@ public class MemoryRaftLog extends RaftLogBase {
 
   @Override
   public List<CompletableFuture<Long>> appendImpl(List<LogEntryProto> logEntryProtos) {
-    return appendImpl(logEntryProtos, () -> { });
+    return appendImpl(logEntryProtos, ignored -> { });
   }
 
   @Override
-  protected List<CompletableFuture<Long>> appendImpl(List<LogEntryProto> logEntryProtos, Runnable beforeAppend) {
+  protected List<CompletableFuture<Long>> appendImpl(List<LogEntryProto> logEntryProtos,
+      Consumer<List<LogEntryProto>> beforeAppend) {
     checkLogState();
     if (logEntryProtos == null || logEntryProtos.isEmpty()) {
       return Collections.emptyList();
     }
     try(AutoCloseableLock writeLock = writeLock()) {
-      for (LogEntryProto entry : logEntryProtos) {
-        if (entry.getIndex() > getLastCommittedIndex()) {
-          break;
-        }
-        Preconditions.assertTrue(contains(TermIndex.valueOf(entry)),
-            "Cannot replace committed log entry: entry=%s, committedIndex=%s",
-            TermIndex.valueOf(entry), getLastCommittedIndex());
-      }
+      validateCommittedEntries(logEntryProtos);
       // Before truncating the entries, we first need to check if some
       // entries are duplicated. If the leader sends entry 6, entry 7, then
       // entry 6 again, without this check the follower may truncate entry 7
@@ -227,7 +222,9 @@ public class MemoryRaftLog extends RaftLogBase {
       } else {
         futures = new ArrayList<>(logEntryProtos.size() - index);
       }
-      beforeAppend.run();
+      if (index < logEntryProtos.size()) {
+        beforeAppend.accept(logEntryProtos.subList(index, logEntryProtos.size()));
+      }
       for (int i = index; i < logEntryProtos.size(); i++) {
         LogEntryProto logEntryProto = logEntryProtos.get(i);
         this.entries.add(logEntryProto);

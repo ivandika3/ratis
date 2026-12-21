@@ -18,7 +18,7 @@
 
 # Append acceptance and durability
 
-This note describes the RATIS-2847 restructuring in the working tree as reviewed on 2026-12-09. It complements [the implementation comparison](raft-append-ordering-comparison.md) and [performance workload instructions](append-performance.md). It records implementation contracts and remaining limitations; it does not claim measured performance parity with the previous implementation, Ozone, etcd, or Sofa-JRaft.
+RATIS-2847 protects followers from delayed requests that passed admission before a term change. The server serializes protocol decisions, the log owns accepted entries, and the disk worker establishes durability. See the [workload instructions](append-performance.md) and [historical measurements](append-performance-results.md).
 
 ## One authoritative accepted log
 
@@ -45,25 +45,17 @@ See [handler orchestration][handler] and [acceptance and retry][acceptance]. Met
 - **Accepted:** entries are visible to subsequent log lookups before return, persistence order is established, and returned futures cover durability. A matching entry whose write is pending contributes its existing durability future.
 - **Retry:** the attempt has not changed the log or run the configuration callback. The result supplies an advisory capacity future. Completion grants no reservation; the handler must acquire the server monitor, revalidate term/lifecycle/prefix/snapshot state, and try again.
 
-The overload accepting `beforeAppend` obtains submission capacity first, then invokes the configuration update before new entries' state-machine callbacks. The concrete log implementation still resolves conflicts and protects the committed prefix before inserting new entries. The callback is not a rollback transaction: if a runtime failure occurs after a prefix of an operation has changed configuration or memory state, the handler closes the division rather than continuing with partially accepted state. See [the interface contract][contract], [segmented acceptance][segmented], [configuration hook and failure handling][acceptance].
+The [segmented log][segmented] and [memory log][memory] resolve conflicts under the write lock. They pass only the changed suffix to the configuration callback before the new entries' state-machine callbacks. For example, if an uncommitted configuration at index 6 follows data at index 5, retrying just entry 5 must leave configuration 6 in effect. A conflicting entry at index 6 must remove it. If a callback fails partway through acceptance, the [handler][acceptance] closes the division because memory state may already have changed.
 
-The default interface implementation preserves compatibility by delegating to the existing append implementation and may block. `RaftLogBase` serializes its callback overload using the existing sequential runner. The segmented log overrides both overloads to provide capacity-aware acceptance; the memory log performs its acceptance synchronously. Callers must not assume that every third-party `RaftLog` adapter automatically has the segmented implementation's nonblocking submission behavior. See [defaults][contract], [base implementation][base], and [memory implementation][memory].
+The [default implementation][contract] can block while submitting to an existing log adapter. [RaftLogBase][base] uses the sequential runner to guard against overlapping mutations. The segmented log additionally provides nonblocking capacity checks.
 
 ## Bounded disk queue and ordered staging
 
-The physical `DataBlockingQueue` retains its configured byte and element limits. The new worker submission path does not increase those limits or wait for physical queue space on the follower's accepting thread. Instead:
+The physical disk queue retains its byte and element limits. All producers hold the log write lock. [startAppend()][worker-submit] checks whether earlier staged tasks are still waiting for space. If so, it returns a capacity future before any mutation. Otherwise the worker offers tasks directly to the queue while the accepting thread processes the batch.
 
-1. `startAppend()` reserves the ordinary append-submission slot or returns its current availability notification.
-2. During the accepted operation, tasks are offered inline when there is no staged predecessor. This retains overlap between I/O and processing of later entries in the batch.
-3. If a task cannot fit, it and the remaining tasks of that accepted batch are staged in order.
-4. `endAppend()` offers the staged tasks without waiting. If needed, the single append executor waits for the disk worker to free queue capacity and finishes publishing the batch.
-5. The availability notification completes when submission finishes, not when disk persistence finishes. Another append may then be accepted while disk writes remain in progress.
+When a task cannot fit, [PendingTasks][worker-state] stages it and subsequent tasks in FIFO order. After each dequeue the disk worker [refills the queue][worker-drain] before executing the dequeued task. This also lets the worker see the next write when deciding whether to batch a flush. The worker completes the availability future outside the pending task monitor as soon as all staged tasks have entered the queue. The next request can then be accepted while disk writes remain in flight.
 
-At most one ordinary accepted append is waiting to finish submission. This bounds ordinary staging by one accepted request's task batch, in addition to the bounded disk queue; it is not a fixed additional byte limit independent of request size. Snapshot control batches can follow that batch in a separate ordered chain, so the total staging bound must not be described simply as “queue plus one batch” for arbitrarily many snapshot operations. See [submission state and admission][worker-state], [publication][worker-submit], and [task creation][worker-add].
-
-This is a bound on physical submission and ordinary staging, not on total outstanding durability work. With asynchronous flush enabled, the worker can drain physical tasks into flush-executor work and pending durability futures faster than storage completes them. Those pending operations can grow separately from the physical queue. A global memory/byte bound would require additional end-to-end durability backpressure; this restructuring does not provide that bound.
-
-The submission monitor protects ordering state, task lists, and notification. Waiting for disk capacity happens in the append executor, with that monitor released. The server monitor and log lock are not held by that executor while it waits. Tasks already published remain in the physical queue's order; a later accepted conflicting append cannot jump ahead of a staged predecessor.
+Only one ordinary append can have staged tasks at a time. Additional snapshot controls can follow it in the same FIFO. The amount of staged data depends on request size, and the physical queue limits do not bound the number of pending snapshot controls or the asynchronous flush backlog. [Legacy producers][worker-add] wait for staged tasks before submitting directly to the queue.
 
 ## Durability belongs to the actual pending operation
 
@@ -81,6 +73,8 @@ Logical truncation can replace memory entries before the disk worker reaches the
 
 `flushIndexLimit` invalidates that suffix immediately when truncation is accepted. `getFlushIndex()` caps the worker's physical progress by the active logical limit, while respecting the installed snapshot index. The truncate task is fenced behind earlier asynchronous flush callbacks, resets the worker's completion index for the new suffix, and only successful completion can clear the corresponding limit. An older truncate completion cannot clear a newer truncate's limit because clearing uses compare-and-set on that operation's reference. See [logical truncation][truncate], [flush-index reads][flush-index], and [worker truncate completion][worker-truncate].
 
+A partial truncation normally ends below the last written index. A file operation failure at that lower index must fail the truncate future and leave the limit in place. [The worker][worker-failure] schedules division shutdown once, including when one failed asynchronous flush propagates through many later callbacks.
+
 Each limit installation and successful clearing publishes a fresh reference. A reader captures the reference, reads the worker index, and retries if the reference changed. A complete install-and-clear cycle therefore cannot masquerade as an unchanged limit while the reader combines an old worker index with the replacement log. This is an identity check across generations, not merely a comparison of numeric index values.
 
 Asynchronous flushes may execute with overlap, but their callbacks are chained in submission order so only a complete durable prefix advances the flush index and completes entry futures. A later callback cannot make an earlier unfinished state-machine flush disappear from that prefix. `WriteLogTasks` starts at the actual recovered index, including the empty-log value, so the first entry is not considered complete through an implicit initial zero. Truncation resets its completion index before replacement entries execute, so a replacement cannot borrow durability from an older entry at the same index. See [callback ordering][flush], [completion-index initialization][worker-start], and [worker truncate completion][worker-truncate].
@@ -91,7 +85,7 @@ Asynchronous flushes may execute with overlap, but their callbacks are chained i
 
 Snapshot synchronization no longer clears the physical disk queue. It is an ordered control task following earlier accepted operations, including any batch still being published. The snapshot task waits for earlier asynchronous flush futures before advancing worker indexes. This preserves a retained suffix whose persistence was already accepted but not completed.
 
-`onSnapshotInstalled()` groups snapshot synchronization, applicable segment closure, and purge behind the submission chain. Its returned future combines synchronization and purge completion. `getFlushIndex()` also respects the installed snapshot index. Asynchronous flush operations are tracked so an earlier flush cannot be silently discarded from the snapshot completion contract. See [snapshot installation][snapshot], [snapshot control task][worker-snapshot], and [flush tracking][flush].
+`onSnapshotInstalled()` groups snapshot synchronization, applicable segment closure, and purge in submission order. Its returned future combines synchronization and purge completion. `getFlushIndex()` also respects the installed snapshot index. Asynchronous flush operations are tracked so an earlier flush cannot be silently discarded from the snapshot completion contract. See [snapshot installation][snapshot], [snapshot control task][worker-snapshot], and [flush tracking][flush].
 
 ## Monitor scope and compatibility limitations
 
@@ -103,43 +97,36 @@ Legacy synchronous append/control producers retain their blocking interface. The
 
 The compose configuration flag is retained. Enabled composition sequences logical acceptance of same-term non-heartbeat requests; it no longer sequences full disk persistence. Higher-term requests do not wait on an obsolete term's acceptance chain. Heartbeats bypass that chain but still undergo current-state checks. Rejection or transient lifecycle failure completes the acceptance notification normally, so it does not poison subsequent requests. Disabled composition goes directly to the same capacity-aware acceptance interface. Both modes preserve mutation-time and acknowledgement-time validation. See [same-term composition][handler].
 
-## Scope of further simplification
-
-The large handler-side pending-index implementation has been deleted. Remaining state corresponds to three independent facts: protocol admission/acceptance order, accepted disk submission order, and durability of the actual entry operation. Combining their futures would recreate either premature acknowledgement or unnecessary disk serialization.
-
-The smallest useful follow-up would be to encapsulate the worker's append/snapshot submission state behind the existing worker methods if its maintenance grows harder. The interface should keep reservation, acceptance, publication order, and close failure explicit. Moving that state back into the RPC handler, adding another generic queue facade, or replacing it with an unbounded executor would not remove the underlying ordering requirements. No further architectural cleanup is claimed necessary for this change without concrete evidence from review or measurement.
-
 ## Validation
 
-The selected correctness checks passed 65 distinct test cases across the selected runs: 23 append regressions, 33 segmented-log cases, two memory-log cases, three gRPC snapshot cases, one gRPC stale-append case, one data-stream cluster case, and two asynchronous/streaming FileStore cases. The four state-machine-data parameter cases were rerun successfully after strengthening their final-index assertion. Checkstyle and SpotBugs passed across the selected reactor and its dependencies.
+The [append regressions][tests] cover stale terms, retries under queue saturation, retained snapshots, configuration changes, duplicate durability and heartbeat commits. The [failed truncation test][truncate-test] checks both a missing segment and an invalid file path while replacing entries. The [async flush test][async-test] checks that one failed flush with queued successors triggers a single shutdown.
 
-The new deterministic regressions reproduced duplicate durability, committed overwrite, overlapping suffix, and asynchronous flush failures before their fixes. They also cover capacity waits during term changes, close, retained snapshot suffixes, configuration/callback ordering, first-entry durability, out-of-order flush completion, heartbeat commit during pending truncation, whole-log truncation, and no-op truncation. Both composition settings are covered for the protocol races. The existing state-machine data test now requires the final accepted entry to become durable in every mode: the ordered callback chain prevents a later callback from regressing the flush index when multiple flushes share one state-machine future.
+The [benchmark results](append-performance-results.md) predate the queue refill simplification. They cover a single-host FileStore workload. Representative Ozone measurements and overload tests are still needed to evaluate the compose flag.
 
-All ten benchmark scenarios passed write acknowledgement and readback verification. The [local benchmark results](append-performance-results.md) retain the full measurements, warmups, source identity, and comparison limits. They do not establish representative deployment or Ozone parity; the compose flag remains in place.
-
-[contract]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server-api/src/main/java/org/apache/ratis/server/raftlog/RaftLog.java:51
-[handler]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/impl/AppendEntriesHandler.java:116
-[acceptance]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/impl/AppendEntriesHandler.java:164
-[completion]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/impl/AppendEntriesHandler.java:221
-[base]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/RaftLogBase.java:347
-[memory]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/memory/MemoryRaftLog.java:191
-[segmented]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java:488
-[pending]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java:449
-[truncate]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java:377
-[snapshot]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java:579
-[close]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java:602
-[worker-state]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java:161
-[worker-submit]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java:339
-[worker-add]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java:464
-[worker-fail]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java:441
-[worker-snapshot]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java:295
-[flush]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java:620
-[metadata]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/impl/RaftServerImpl.java:676
-
-[flush-index]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java:558
-
-[worker-truncate]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java:946
-
-[worker-start]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java:263
-
-[flush-scheduling]: /Users/ivan.andika/.codex/worktrees/c7b8/ratis-community/ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java:584
+[contract]: ../ratis-server-api/src/main/java/org/apache/ratis/server/raftlog/RaftLog.java#L51
+[handler]: ../ratis-server/src/main/java/org/apache/ratis/server/impl/AppendEntriesHandler.java#L116
+[acceptance]: ../ratis-server/src/main/java/org/apache/ratis/server/impl/AppendEntriesHandler.java#L164
+[completion]: ../ratis-server/src/main/java/org/apache/ratis/server/impl/AppendEntriesHandler.java#L221
+[base]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/RaftLogBase.java#L360
+[memory]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/memory/MemoryRaftLog.java#L191
+[segmented]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java#L488
+[pending]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java#L449
+[truncate]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java#L377
+[snapshot]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java#L569
+[close]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java#L592
+[worker-state]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java#L310
+[worker-submit]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java#L393
+[worker-add]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java#L406
+[worker-fail]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java#L359
+[worker-snapshot]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java#L286
+[flush]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java#L553
+[metadata]: ../ratis-server/src/main/java/org/apache/ratis/server/impl/RaftServerImpl.java#L676
+[flush-index]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLog.java#L548
+[worker-truncate]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java#L884
+[worker-start]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java#L255
+[flush-scheduling]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java#L516
+[worker-drain]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java#L334
+[worker-failure]: ../ratis-server/src/main/java/org/apache/ratis/server/raftlog/segmented/SegmentedRaftLogWorker.java#L466
+[tests]: ../ratis-server/src/test/java/org/apache/ratis/server/impl/TestStaleAppendEntriesReply.java
+[truncate-test]: ../ratis-server/src/test/java/org/apache/ratis/server/raftlog/segmented/TestTruncateFailure.java
+[async-test]: ../ratis-server/src/test/java/org/apache/ratis/server/raftlog/segmented/TestAsyncFlushFailure.java
