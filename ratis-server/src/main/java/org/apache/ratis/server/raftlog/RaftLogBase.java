@@ -289,6 +289,19 @@ public abstract class RaftLogBase implements RaftLog {
     }
   }
 
+  /** Check the committed prefix under the write lock before invoking conflict resolution callbacks. */
+  protected final void validateCommittedEntries(List<LogEntryProto> entries) {
+    final long committed = getLastCommittedIndex();
+    for (LogEntryProto entry : entries) {
+      if (entry.getIndex() > committed) {
+        break;
+      }
+      final TermIndex ti = TermIndex.valueOf(entry);
+      Preconditions.assertTrue(contains(ti), "Cannot replace committed log entry: entry=%s, committedIndex=%s",
+          ti, committed);
+    }
+  }
+
   @Override
   public final CompletableFuture<Long> truncate(long index) {
     return runner.runSequentially(() -> truncateImpl(index));
@@ -341,6 +354,16 @@ public abstract class RaftLogBase implements RaftLog {
   @Override
   public final List<CompletableFuture<Long>> append(List<LogEntryProto> entries) {
     return runner.runSequentially(() -> appendImpl(entries));
+  }
+
+  @Override
+  public AppendResult tryAppend(List<LogEntryProto> entries, Consumer<List<LogEntryProto>> beforeAppend) {
+    return AppendResult.accepted(runner.runSequentially(() -> appendImpl(entries, beforeAppend)));
+  }
+
+  protected List<CompletableFuture<Long>> appendImpl(List<LogEntryProto> entries,
+      Consumer<List<LogEntryProto>> beforeAppend) {
+    return RaftLog.super.tryAppend(entries, beforeAppend).getFutures();
   }
 
   protected abstract List<CompletableFuture<Long>> appendImpl(List<LogEntryProto> entries);

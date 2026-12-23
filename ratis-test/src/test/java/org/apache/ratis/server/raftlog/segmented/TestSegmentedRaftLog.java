@@ -837,9 +837,8 @@ public class TestSegmentedRaftLog extends BaseTest {
       TimeUnit.SECONDS.sleep(1);
       assertIndices(raftLog, flush, next);
       sm.unblockFlushStateMachineData();
-      // An async flush only advances through the index captured when it was scheduled.
-      final long expectedFlushIndex = useAsyncFlush && !smSyncFlush ? flush + 1 : flush + 2;
-      assertIndicesMultipleAttempts(raftLog, expectedFlushIndex, next);
+      // The final dirty entry must get its own flush even while an earlier state-machine flush is pending.
+      assertIndicesMultipleAttempts(raftLog, flush + 2, next);
 
       t.join();
     }
