@@ -29,6 +29,7 @@ import org.apache.ratis.protocol.SetConfigurationRequest;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.metrics.RaftServerMetricsImpl;
 import org.apache.ratis.server.protocol.TermIndex;
+import org.apache.ratis.server.raftlog.RaftLog;
 import org.apache.ratis.statemachine.TransactionContext;
 import org.apache.ratis.util.JavaUtils;
 import org.apache.ratis.util.Preconditions;
@@ -43,6 +44,8 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -113,7 +116,8 @@ class PendingRequests {
     private final RequestLimits resource;
     /** The size (in byte) of all the requests in this map. */
     private final AtomicLong requestSize = new AtomicLong();
-
+    // Only retain the charge for replies sent before the local flush. Applies can finish out of order.
+    private final NavigableMap<Long, Integer> awaitingFlush = new TreeMap<>();
 
     RequestMap(Object name, int elementLimit, int megabyteLimit, RaftServerMetricsImpl raftServerMetrics) {
       this.name = name;
@@ -159,7 +163,7 @@ class PendingRequests {
      */
     synchronized void releasePermit(Permit permit) {
       if (permits.remove(permit) == null) {
-        // Either put(..) already consumed it, so remove(TermIndex) is responsible for the release,
+        // Either put(..) already consumed it, so remove(..) is responsible for the release,
         // or setNotLeaderException(..) cleared it and closed the resource, which must not be released.
         return;
       }
@@ -184,14 +188,25 @@ class PendingRequests {
       return r;
     }
 
-    PendingRequest remove(TermIndex termIndex) {
+    synchronized PendingRequest remove(TermIndex termIndex, RaftLog log) {
       final PendingRequest r = map.remove(termIndex);
       LOG.debug("{}: PendingRequests.remove {} returns {}", name, termIndex, r);
-      if (r == null) {
-        return null;
+      if (r == null || resource.isClosed()) {
+        return r;
       }
-      releaseResource(Message.getSize(r.getRequest().getMessage()));
+      final int size = Message.getSize(r.getRequest().getMessage());
+      if (termIndex.getIndex() <= log.getFlushIndex()) {
+        releaseResource(size);
+      } else {
+        awaitingFlush.put(termIndex.getIndex(), size);
+      }
       return r;
+    }
+
+    synchronized void releaseFlushed(long flushed) {
+      while (!awaitingFlush.isEmpty() && awaitingFlush.firstKey() <= flushed) {
+        releaseResource(awaitingFlush.pollFirstEntry().getValue());
+      }
     }
 
     /** Reverse the resource accounting performed by {@link #tryAcquire(Message)}. */
@@ -208,6 +223,7 @@ class PendingRequests {
       synchronized (this) {
         resource.close();
         permits.clear();
+        awaitingFlush.clear();
       }
 
       LOG.debug("{}: PendingRequests.setNotLeaderException", name);
@@ -280,6 +296,10 @@ class PendingRequests {
     }
   }
 
+  void releaseFlushed(long flushed) {
+    pendingRequests.releaseFlushed(flushed);
+  }
+
   void failSetConfiguration(RaftException e) {
     Preconditions.assertTrue(pendingSetConf != null);
     pendingSetConf.setException(e);
@@ -294,8 +314,8 @@ class PendingRequests {
   }
 
   /** @return the removed the {@link PendingRequest} for the given {@link TermIndex}. */
-  PendingRequest remove(TermIndex termIndex) {
-    final PendingRequest pending = pendingRequests.remove(termIndex);
+  PendingRequest remove(TermIndex termIndex, RaftLog log) {
+    final PendingRequest pending = pendingRequests.remove(termIndex, log);
     if (pending != null) {
       Preconditions.assertEquals(termIndex, pending.getTermIndex(), "termIndex");
     }

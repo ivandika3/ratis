@@ -431,6 +431,31 @@ Ratis will temporarily stall the new IO Tasks.
 | **Type**        | int                                                                             |
 | **Default**     | 128                                                                             |
 
+| **Property**    | `raft.server.log.commit-before-flush.enabled`                       |
+|:----------------|:-----------------------------------------------------------------|
+| **Description** | Allow a peer to commit and apply ordinary writes before local flush |
+| **Type**        | boolean                                                          |
+| **Default**     | false                                                            |
+
+With this option enabled, the leader still needs a quorum of peers that have persisted the entry.
+The leader counts its own copy only after flushing it. A follower can commit a matching entry in
+memory, but acknowledges replication only after flushing it. A successful `MAJORITY` write can
+therefore return before the leader flushes its own copy. Write limits still count the request until
+both application and local persistence finish.
+
+The leader waits for local persistence before committing a configuration change. Application waits
+for local persistence at configuration changes, conflicting replacements and entries with external
+state machine data or streams. Snapshots wait for the submitted entries to be flushed.
+
+Upgrade all peers and clients that interpret `CommitInfoProto` before enabling this option.
+For each peer, `ProtoUtils.getCommittedAndPersistedIndex` returns `min(commitIndex, persistedIndex)`
+or just `commitIndex` for older peers that omit `persistedIndex`. The `MAJORITY_COMMITTED`
+and `ALL_COMMITTED` watches use both conditions on each counted peer. Neither guarantees application.
+
+Use a persistent log and disable `raft.server.log.unsafe-flush.enabled` on every peer.
+Both synchronous and asynchronous flush are supported. If the state machine persists applied
+transactions independently, verify that it can recover when its state is ahead of the local Raft log.
+
 | **Property**    | `raft.server.log.unsafe-flush.enabled`                                                        |
 |:----------------|:----------------------------------------------------------------------------------------------|
 | **Description** | unsafe-flush allows increasing flush index without waiting the actual async-flush to complete |

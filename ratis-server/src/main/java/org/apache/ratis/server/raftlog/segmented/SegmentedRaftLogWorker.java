@@ -116,40 +116,56 @@ class SegmentedRaftLogWorker {
     }
   }
 
-  static class WriteLogTasks {
+  /** Writes and flush callbacks stay with the log for which they were scheduled. */
+  private class WriteLogTasks {
     private final Queue<WriteLog> q = new LinkedList<>();
-    private volatile long index;
+    private final RaftLogIndex flushIndex;
+    private final CompletableFuture<Long> truncate;
+    private CompletableFuture<Void> lastFlush = CompletableFuture.completedFuture(null);
+    private CompletableFuture<Void> stateMachineWrites = CompletableFuture.completedFuture(null);
 
-    void offerOrCompleteFuture(WriteLog writeLog) {
-      if (writeLog.getEndIndex() <= index || !offer(writeLog)) {
-        writeLog.completeFuture();
+    WriteLogTasks(long index, CompletableFuture<Long> truncate) {
+      this.flushIndex = new RaftLogIndex("flushIndex", index);
+      this.truncate = truncate;
+    }
+
+    synchronized void add(WriteLog task) {
+      q.add(task);
+    }
+
+    synchronized CompletableFuture<Long> getPending(long index) {
+      if (index <= flushIndex.get()) {
+        return CompletableFuture.completedFuture(index);
       }
-    }
-
-    private synchronized boolean offer(WriteLog writeLog) {
-      if (writeLog.getEndIndex() <= index) { // compare again synchronized
-        return false;
-      }
-      q.offer(writeLog);
-      return true;
-    }
-
-    /** Set the index without completing any futures, e.g. when the flush index is reset. */
-    synchronized void setIndex(long i) {
-      index = i;
-    }
-
-    synchronized void updateIndex(long i) {
-      index = i;
-
-      for(;;) {
-        final Task peeked = q.peek();
-        if (peeked == null || peeked.getEndIndex() > index) {
-          return;
+      for (WriteLog write : q) {
+        if (write.getEndIndex() == index) {
+          return write.getFuture();
         }
-        final Task polled = q.poll();
-        Preconditions.assertTrue(polled == peeked);
-        polled.completeFuture();
+      }
+      // A retained prefix may still be flushing in the log that is being truncated.
+      if (truncate != null) {
+        return truncate.thenApply(ignored -> index);
+      }
+      throw new IllegalStateException("No pending write at " + index);
+    }
+
+    private synchronized WriteLog poll(long index) {
+      return !q.isEmpty() && q.peek().getEndIndex() <= index ? q.remove() : null;
+    }
+
+    void fail(long index, Throwable failure) {
+      for (WriteLog task; (task = poll(index)) != null; ) {
+        task.getFuture().completeExceptionally(failure);
+      }
+    }
+
+    void complete(long index) {
+      flushIndex.updateIncreasingly(index, traceIndexChange);
+      for (WriteLog task; (task = poll(index)) != null; ) {
+        task.completeFuture();
+      }
+      if (this == writeTasks && submitUpdateCommitEvent != null) {
+        submitUpdateCommitEvent.run();
       }
     }
   }
@@ -162,7 +178,8 @@ class SegmentedRaftLogWorker {
    * The task queue accessed by rpc handler threads and the io worker thread.
    */
   private final DataBlockingQueue<Task> queue;
-  private final WriteLogTasks writeTasks = new WriteLogTasks();
+  // Replaced under the log write lock before a truncated index can be reused.
+  private volatile WriteLogTasks writeTasks = new WriteLogTasks(RaftLog.INVALID_LOG_INDEX, null);
   private volatile boolean running = true;
   private final ExecutorService workerThreadExecutor;
   private final RaftStorage storage;
@@ -181,8 +198,6 @@ class SegmentedRaftLogWorker {
   /** the index of the last entry that has been written */
   private long lastWrittenIndex;
   private volatile int flushBatchSize = 0;
-  /** the largest index of the entry that has been flushed */
-  private final RaftLogIndex flushIndex = new RaftLogIndex("flushIndex", 0);
   /** the index up to which cache can be evicted - max of snapshotIndex and
    * largest index in a closed segment */
   private final RaftLogIndex safeCacheEvictIndex = new RaftLogIndex("safeCacheEvictIndex", 0);
@@ -225,7 +240,7 @@ class SegmentedRaftLogWorker {
 
     // Server Id can be null in unit tests
     metricRegistry.addDataQueueSizeGauge(queue::getNumElements);
-    metricRegistry.addLogWorkerQueueSizeGauge(writeTasks.q::size);
+    metricRegistry.addLogWorkerQueueSizeGauge(() -> writeTasks.q.size());
     metricRegistry.addFlushBatchSizeGauge(() -> flushBatchSize);
 
     final int bufferSize = RaftServerConfigKeys.Log.writeBufferSize(properties).getSizeInt();
@@ -248,16 +263,10 @@ class SegmentedRaftLogWorker {
         : ConcurrentUtils.newSingleThreadExecutor(name + "-flush");
   }
 
-  private void setLastWrittenIndex(long index, String op) {
-    lastWrittenIndex = index;
-    flushIndex.setUnconditionally(index, infoIndexChange);
-    writeTasks.setIndex(index);
-    LOG.info("{}: set lastWrittenIndex to {} for {}", name, index, op);
-  }
-
   void start(long latestIndex, long evictIndex, File openSegmentFile) throws IOException {
     LOG.trace("{} start(latestIndex={}, openSegmentFile={})", name, latestIndex, openSegmentFile);
-    setLastWrittenIndex(latestIndex, "start");
+    lastWrittenIndex = latestIndex;
+    writeTasks = new WriteLogTasks(latestIndex, null);
     safeCacheEvictIndex.setUnconditionally(evictIndex, infoIndexChange);
     if (openSegmentFile != null) {
       Preconditions.assertTrue(openSegmentFile.exists());
@@ -284,10 +293,21 @@ class SegmentedRaftLogWorker {
    * worker's state accordingly.
    */
   void syncWithSnapshot(long lastSnapshotIndex) {
-    queue.clear();
-    setLastWrittenIndex(lastSnapshotIndex, "syncWithSnapshot");
-    safeCacheEvictIndex.setUnconditionally(lastSnapshotIndex, infoIndexChange);
-    pendingFlushNum = 0;
+    writeTasks = new WriteLogTasks(lastSnapshotIndex, null);
+    // Reset the writer in queue order. A write already executing must not overwrite the snapshot index.
+    addIOTask(new Task() {
+      @Override
+      void execute() {
+        lastWrittenIndex = lastSnapshotIndex;
+        safeCacheEvictIndex.setUnconditionally(lastSnapshotIndex, infoIndexChange);
+        pendingFlushNum = 0;
+      }
+
+      @Override
+      long getEndIndex() {
+        return lastSnapshotIndex;
+      }
+    });
   }
 
   @Override
@@ -345,10 +365,8 @@ class SegmentedRaftLogWorker {
               }
             }
           } catch (IOException e) {
-            if (task.getEndIndex() < lastWrittenIndex) {
-              LOG.info("Ignore IOException when handling task " + task
-                  + " which is smaller than the lastWrittenIndex."
-                  + " There should be a snapshot installed.", e);
+            if (task instanceof PurgeLog && task.getEndIndex() < lastWrittenIndex) {
+              LOG.info("{}: Ignoring failure to purge old segments for {}", name, task, e);
             } else {
               task.failed(e);
               if (logIOException == null) {
@@ -392,30 +410,34 @@ class SegmentedRaftLogWorker {
     return pendingFlushNum > 0 && !(queue.peek() instanceof WriteLog);
   }
 
-  private void flushIfNecessary() throws IOException {
+  private void flushIfNecessary(WriteLogTasks tasks) throws IOException {
     if (shouldFlush()) {
       raftLogMetrics.onRaftLogFlush();
       LOG.debug("{}: flush {}", name, out);
       try(UncheckedAutoCloseable ignored = raftLogMetrics.startFlushTimer()) {
-        final CompletableFuture<Void> f = stateMachine != null ?
+        CompletableFuture<Void> f = stateMachine != null ?
             stateMachine.data().flush(lastWrittenIndex) :
             CompletableFuture.completedFuture(null);
         if (stateMachineDataPolicy.isSync()) {
           stateMachineDataPolicy.getFromFuture(f, () -> this + "-flushStateMachineData");
+        } else if (!JavaUtils.isCompletedNormally(tasks.stateMachineWrites)) {
+          f = CompletableFuture.allOf(f, tasks.stateMachineWrites);
         }
-        flushBatchSize = (int)(lastWrittenIndex - flushIndex.get());
+        tasks.stateMachineWrites = CompletableFuture.completedFuture(null);
+        flushBatchSize = pendingFlushNum;
+        pendingFlushNum = 0;
         if (unsafeFlush) {
-          // unsafe-flush: call updateFlushedIndexIncreasingly() without waiting the underlying FileChannel.force(..).
+          // Unsafe flush acknowledges writes before FileChannel.force completes.
           unsafeFlushOutStream();
-          updateFlushedIndexIncreasingly();
+          tasks.complete(lastWrittenIndex);
         } else if (asyncFlush) {
-          asyncFlushOutStream(f);
+          asyncFlushOutStream(tasks, f);
         } else {
           flushOutStream();
           if (!stateMachineDataPolicy.isSync()) {
             IOUtils.getFromFuture(f, () -> this + "-flushStateMachineData");
           }
-          updateFlushedIndexIncreasingly();
+          tasks.complete(lastWrittenIndex);
         }
       }
     }
@@ -426,18 +448,19 @@ class SegmentedRaftLogWorker {
     out.asyncFlush(flushExecutor).whenComplete((v, e) -> logSyncTimerContext.stop());
   }
 
-  private void asyncFlushOutStream(CompletableFuture<Void> stateMachineFlush) throws IOException {
+  private void asyncFlushOutStream(WriteLogTasks tasks, CompletableFuture<Void> stateMachineFlush) throws IOException {
     final long scheduledFlushIndex = lastWrittenIndex;
     final Timekeeper.Context logSyncTimerContext = raftLogMetrics.getSyncTimer().time();
-    out.asyncFlush(flushExecutor)
-        .thenCombine(stateMachineFlush, (async, sm) -> async)
+    // State machine writes and flushes may finish out of order. Publish only a contiguous prefix.
+    tasks.lastFlush = CompletableFuture.allOf(tasks.lastFlush, out.asyncFlush(flushExecutor), stateMachineFlush)
         .whenComplete((v, e) -> {
           logSyncTimerContext.stop();
           if (e == null) {
-            updateFlushedIndexIncreasingly(scheduledFlushIndex);
+            tasks.complete(scheduledFlushIndex);
           } else {
             LOG.error("{} Failed asyncFlush", this, e);
-            server.close();
+            tasks.fail(scheduledFlushIndex, JavaUtils.unwrapCompletionException(e));
+            Optional.ofNullable(server).ifPresent(RaftServer.Division::close);
           }
         });
   }
@@ -446,21 +469,6 @@ class SegmentedRaftLogWorker {
     try(UncheckedAutoCloseable ignored = Timekeeper.start(raftLogMetrics.getSyncTimer())) {
       out.flush();
     }
-  }
-
-  private void updateFlushedIndexIncreasingly() {
-    updateFlushedIndexIncreasingly(lastWrittenIndex);
-  }
-
-  private void updateFlushedIndexIncreasingly(long index) {
-    flushIndex.updateIncreasingly(index, traceIndexChange);
-    postUpdateFlushedIndex(Math.toIntExact(lastWrittenIndex - index));
-    writeTasks.updateIndex(index);
-  }
-
-  private void postUpdateFlushedIndex(int count) {
-    pendingFlushNum = count;
-    Optional.ofNullable(submitUpdateCommitEvent).ifPresent(Runnable::run);
   }
 
   /**
@@ -482,12 +490,20 @@ class SegmentedRaftLogWorker {
   }
 
   Task writeLogEntry(LogEntryProto entry, TransactionContext context) {
-    return addIOTask(new WriteLog(entry, context));
+    final WriteLog task = new WriteLog(entry, context);
+    writeTasks.add(task);
+    return addIOTask(task);
+  }
+
+  CompletableFuture<Long> getPendingWrite(long index) {
+    return writeTasks.getPending(index);
   }
 
   Task truncate(TruncationSegments ts, long index) {
     LOG.info("{}: Truncating segments {}, start index {}", name, ts, index);
-    return addIOTask(new TruncateLog(ts, index));
+    final TruncateLog task = new TruncateLog(ts, index);
+    writeTasks = task.tasks;
+    return addIOTask(task);
   }
 
   void closeLogSegment(LogSegment segmentToClose) {
@@ -527,6 +543,7 @@ class SegmentedRaftLogWorker {
   }
 
   private class WriteLog extends Task {
+    private final WriteLogTasks tasks = writeTasks;
     private final LogEntryProto entry;
     private final CompletableFuture<?> stateMachineFuture;
     private final CompletableFuture<Long> combined;
@@ -539,7 +556,7 @@ class SegmentedRaftLogWorker {
           final ClientInvocationId invocationId = ClientInvocationId.valueOf(proto);
           final CompletableFuture<DataStream> removed = server.getDataStreamMap().remove(invocationId);
           this.stateMachineFuture = removed == null? stateMachine.data().link(null, entry)
-              : removed.thenApply(stream -> stateMachine.data().link(stream, entry));
+              : removed.thenCompose(stream -> stateMachine.data().link(stream, entry));
         } else {
           this.stateMachineFuture = null;
         }
@@ -553,14 +570,21 @@ class SegmentedRaftLogWorker {
           throw e;
         }
       }
-      this.combined = stateMachineFuture == null? super.getFuture()
-          : super.getFuture().thenCombine(stateMachineFuture, (index, stateMachineResult) -> index);
+      // In safe modes the flush already waits for the data write.
+      this.combined = unsafeFlush && stateMachineFuture != null
+          ? super.getFuture().thenCombine(stateMachineFuture, (index, stateMachineResult) -> index)
+          : super.getFuture();
     }
 
     @Override
     void failed(IOException e) {
-      stateMachine.event().notifyLogFailed(e, entry);
-      super.failed(e);
+      try {
+        if (stateMachine != null) {
+          stateMachine.event().notifyLogFailed(e, entry);
+        }
+      } finally {
+        tasks.fail(getEndIndex(), e);
+      }
     }
 
     @Override
@@ -575,13 +599,17 @@ class SegmentedRaftLogWorker {
 
     @Override
     void done() {
-      writeTasks.offerOrCompleteFuture(this);
+      // Completed by the flush covering this write.
     }
 
     @Override
     public void execute() throws IOException {
-      if (stateMachineDataPolicy.isSync() && stateMachineFuture != null) {
-        stateMachineDataPolicy.getFromFuture(stateMachineFuture, () -> this + "-writeStateMachineData");
+      if (stateMachineFuture != null) {
+        if (stateMachineDataPolicy.isSync()) {
+          stateMachineDataPolicy.getFromFuture(stateMachineFuture, () -> this + "-writeStateMachineData");
+        } else if (!unsafeFlush && !JavaUtils.isCompletedNormally(stateMachineFuture)) {
+          tasks.stateMachineWrites = CompletableFuture.allOf(tasks.stateMachineWrites, stateMachineFuture);
+        }
       }
 
       raftLogMetrics.onRaftLogAppendEntry();
@@ -591,7 +619,7 @@ class SegmentedRaftLogWorker {
       out.write(entry);
       lastWrittenIndex = entry.getIndex();
       pendingFlushNum++;
-      flushIfNecessary();
+      flushIfNecessary(tasks);
     }
 
     @Override
@@ -639,7 +667,7 @@ class SegmentedRaftLogWorker {
         final Path deleted = FileUtils.deleteFile(openFile);
         LOG.info("{}: Deleted empty RaftLog segment: startEnd={}, path={}", name, openStartEnd, deleted);
       }
-      updateFlushedIndexIncreasingly();
+      // The last write scheduled its flush before the roll. Closing the file alone does not flush external data.
       safeCacheEvictIndex.updateToMax(endIndex, traceIndexChange);
     }
 
@@ -687,11 +715,14 @@ class SegmentedRaftLogWorker {
   }
 
   private class TruncateLog extends Task {
+    private final WriteLogTasks previous = writeTasks;
+    private final WriteLogTasks tasks;
     private final TruncationSegments segments;
     private CompletableFuture<Void> stateMachineFuture = null;
 
     TruncateLog(TruncationSegments ts, long index) {
       this.segments = ts;
+      this.tasks = new WriteLogTasks(Math.min(getFlushIndex(), index - 1), getFuture());
       if (stateMachine != null) {
         // TruncateLog and WriteLog instance is created while taking a RaftLog write lock.
         // StateMachine call is made inside the constructor so that it is lock
@@ -704,6 +735,8 @@ class SegmentedRaftLogWorker {
 
     @Override
     void execute() throws IOException {
+      // The retained prefix is durable only after all previously scheduled flushes finish.
+      IOUtils.getFromFuture(previous.lastFlush, () -> this + "-flushBeforeTruncate");
       freeSegmentedRaftLogOutputStream();
 
       Long newEndIndex = null;
@@ -744,9 +777,10 @@ class SegmentedRaftLogWorker {
         IOUtils.getFromFuture(stateMachineFuture, () -> this + "-truncateStateMachineData");
       }
       Preconditions.assertTrue(newEndIndex != null);
-      setLastWrittenIndex(newEndIndex, "truncate");
+      lastWrittenIndex = newEndIndex;
+      tasks.complete(newEndIndex);
       safeCacheEvictIndex.setUnconditionally(lastWrittenIndex, infoIndexChange);
-      postUpdateFlushedIndex(0);
+      pendingFlushNum = 0;
     }
 
     @Override
@@ -766,7 +800,7 @@ class SegmentedRaftLogWorker {
   }
 
   long getFlushIndex() {
-    return flushIndex.get();
+    return writeTasks.flushIndex.get();
   }
 
   long getSafeCacheEvictIndex() {

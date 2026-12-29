@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
@@ -44,6 +45,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Stream;
 
 public class TestStateMachineUpdater {
   private final RaftServerImpl server = Mockito.mock(RaftServerImpl.class);
@@ -76,6 +78,61 @@ public class TestStateMachineUpdater {
     Mockito.when(log.get(index)).thenReturn(entry);
     Mockito.when(server.applyLogToStateMachine(entry)).thenAnswer(invocation -> future.exceptionally(e -> null));
     return future;
+  }
+
+  @Test
+  public void testSnapshotWaitsForUnflushedApply() throws Exception {
+    final RaftProperties properties = new RaftProperties();
+    RaftServerConfigKeys.Log.setCommitBeforeFlushEnabled(properties, true);
+    RaftServerConfigKeys.Snapshot.setAutoTriggerEnabled(properties, true);
+    RaftServerConfigKeys.Snapshot.setAutoTriggerThreshold(properties, 1);
+    updater = newUpdater(properties);
+    Mockito.when(log.getLastCommittedIndex()).thenReturn(1L);
+    Mockito.doReturn(1L).when(stateMachine).takeSnapshot();
+    mockWrite(1).complete(Message.EMPTY);
+    updater.start();
+    try {
+      Mockito.verify(server, Mockito.timeout(2000)).applyLogToStateMachine(Mockito.any());
+      Mockito.verify(stateMachine, Mockito.after(200).never()).takeSnapshot();
+      Mockito.when(log.getFlushIndex()).thenReturn(1L);
+      updater.notifyUpdater();
+      Mockito.verify(stateMachine, Mockito.timeout(2000)).takeSnapshot();
+    } finally {
+      updater.stopAndJoin();
+    }
+  }
+
+  private static Stream<LogEntryProto> entriesRequiringFlush() {
+    final StateMachineLogEntryProto.Builder data = StateMachineLogEntryProto.newBuilder();
+    data.getStateMachineEntryBuilder().setLogEntryProtoSerializedSize(100);
+    final StateMachineLogEntryProto stream = StateMachineLogEntryProto.newBuilder()
+        .setType(StateMachineLogEntryProto.Type.DATASTREAM).build();
+    return Stream.of(LogProtoUtils.toLogEntryProto(data.build(), 1, 1),
+        LogProtoUtils.toLogEntryProto(stream, 1, 1),
+        LogEntryProto.newBuilder().setTerm(1).setIndex(1)
+            .setConfigurationEntry(RaftConfigurationProto.getDefaultInstance()).build());
+  }
+
+  @ParameterizedTest
+  @MethodSource("entriesRequiringFlush")
+  public void testApplicationWaitsForFlush(LogEntryProto entry) throws Exception {
+    final RaftProperties properties = new RaftProperties();
+    RaftServerConfigKeys.Log.setCommitBeforeFlushEnabled(properties, true);
+    updater = newUpdater(properties);
+    Mockito.when(log.getLastCommittedIndex()).thenReturn(2L);
+    Mockito.when(log.get(1)).thenReturn(entry);
+    Mockito.when(server.applyLogToStateMachine(entry)).thenReturn(CompletableFuture.completedFuture(null));
+    mockWrite(2).complete(Message.EMPTY);
+    updater.start();
+    try {
+      Mockito.verify(log, Mockito.timeout(2000).atLeast(2)).get(1);
+      Mockito.verify(server, Mockito.never()).applyLogToStateMachine(Mockito.any());
+    } finally {
+      Mockito.when(log.getFlushIndex()).thenReturn(1L);
+      updater.notifyUpdater();
+      updater.stopAndJoin();
+    }
+    Assertions.assertEquals(2, applied.get());
   }
 
   @Test

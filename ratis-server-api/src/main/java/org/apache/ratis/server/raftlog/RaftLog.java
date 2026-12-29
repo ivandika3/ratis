@@ -92,13 +92,17 @@ public interface RaftLog extends RaftLogSequentialOps, Closeable {
     return last.getIndex() + 1;
   }
 
-  /** @return the index of the last entry that has been committed. */
+  /**
+   * @return the last committed index. With commit-before-flush enabled, this may exceed {@link #getFlushIndex()}.
+   */
   long getLastCommittedIndex();
 
   /** @return the index of the latest snapshot. */
   long getSnapshotIndex();
 
-  /** @return the index of the last entry that has been flushed to the local storage. */
+  /**
+   * @return the last index flushed locally in the current log. Truncating an uncommitted suffix can lower it.
+   */
   long getFlushIndex();
 
   /** @return the {@link TermIndex} of the last log entry. */

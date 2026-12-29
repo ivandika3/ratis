@@ -223,6 +223,11 @@ public interface ProtoUtils {
         .build();
   }
 
+  /** Older peers reported a commit only after local flush and omitted persistedIndex. */
+  static long getCommittedAndPersistedIndex(CommitInfoProto info) {
+    return info.hasPersistedIndex() ? Math.min(info.getCommitIndex(), info.getPersistedIndex()) : info.getCommitIndex();
+  }
+
   static String toString(CommitInfoProto proto) {
     return RaftPeerId.valueOf(proto.getServer().getId()) + ":c" + proto.getCommitIndex();
   }

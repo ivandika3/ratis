@@ -239,6 +239,10 @@ class SnapshotInstallationHandler {
         // considering a follower peer requiring a snapshot installation does not
         // have a lot of requests
         if (state.getLog().getLastCommittedIndex() >= lastIncludedIndex) {
+          // The leader counts ALREADY_INSTALLED as a durable match. Retry after the local flush.
+          if (state.getLog().getFlushIndex() < lastIncludedIndex) {
+            throw new IOException("Committed entry " + lastIncludedIndex + " is still being flushed");
+          }
           nextChunkIndex.set(snapshotChunkRequest.getRequestIndex() + 1);
           final InstallSnapshotReplyProto reply = toInstallSnapshotReplyProto(leaderId, getMemberId(), callId,
               currentTerm, snapshotChunkRequest.getRequestIndex(), InstallSnapshotResult.ALREADY_INSTALLED);

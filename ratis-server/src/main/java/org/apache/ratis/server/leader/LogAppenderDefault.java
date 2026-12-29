@@ -198,8 +198,9 @@ class LogAppenderDefault extends LogAppenderBase {
       switch (reply.getResult()) {
         case SUCCESS:
           final long oldNextIndex = getFollower().getNextIndex();
-          final long nextIndex = requestHeartbeat
-              ? Math.max(oldNextIndex, requestPreviousIndex + 1) : reply.getNextIndex();
+          final long matchIndex = requestHeartbeat
+              ? Math.min(requestPreviousIndex, reply.getMatchIndex()) : reply.getNextIndex() - 1;
+          final long nextIndex = requestHeartbeat ? Math.max(oldNextIndex, matchIndex + 1) : reply.getNextIndex();
           if (nextIndex < oldNextIndex) {
             throw new IllegalStateException("nextIndex=" + nextIndex
                 + " < oldNextIndex=" + oldNextIndex
@@ -207,9 +208,11 @@ class LogAppenderDefault extends LogAppenderBase {
           }
 
           getFollower().updateAppliedIndex(reply.getFollowerAppliedIndex());
+          final boolean advanced = getFollower().updateMatchIndex(matchIndex);
           if (nextIndex > oldNextIndex) {
-            getFollower().updateMatchIndex(nextIndex - 1);
             getFollower().increaseNextIndex(nextIndex);
+          }
+          if (advanced) {
             getLeaderState().onFollowerSuccessAppendEntries(getFollower());
           }
           break;

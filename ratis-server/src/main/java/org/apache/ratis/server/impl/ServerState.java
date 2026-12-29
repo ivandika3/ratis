@@ -533,13 +533,10 @@ class ServerState {
   boolean containsTermIndex(TermIndex ti) {
     Objects.requireNonNull(ti, "ti == null");
 
-    if (Optional.ofNullable(latestInstalledSnapshot.get()).filter(ti::equals).isPresent()) {
+    if (getLog().contains(ti) || ti.equals(latestInstalledSnapshot.get())) {
       return true;
     }
-    if (Optional.ofNullable(getLatestSnapshot()).map(SnapshotInfo::getTermIndex).filter(ti::equals).isPresent()) {
-      return true;
-    }
-    return getLog().contains(ti);
+    return Optional.ofNullable(getLatestSnapshot()).map(SnapshotInfo::getTermIndex).filter(ti::equals).isPresent();
   }
 
   ReadRequests getReadRequests() {

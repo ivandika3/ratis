@@ -19,7 +19,7 @@ package org.apache.ratis.server.impl;
 
 import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.metrics.Timekeeper;
-import org.apache.ratis.proto.RaftProtos.CommitInfoProto;
+import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto;
 import org.apache.ratis.protocol.RaftGroupMemberId;
 import org.apache.ratis.protocol.exceptions.StateMachineException;
 import org.apache.ratis.server.RaftServerConfigKeys;
@@ -70,6 +70,8 @@ class StateMachineUpdater implements Runnable {
   private final StateMachine stateMachine;
   private final RaftServerImpl server;
   private final RaftLog raftLog;
+  private final boolean commitBeforeFlush;
+  private volatile long replacementEnd = RaftLog.INVALID_LOG_INDEX;
 
   private final boolean triggerSnapshotWhenStopEnabled;
 
@@ -106,6 +108,7 @@ class StateMachineUpdater implements Runnable {
     this.stateMachine = stateMachine;
     this.server = server;
     this.raftLog = serverState.getLog();
+    this.commitBeforeFlush = RaftServerConfigKeys.Log.commitBeforeFlushEnabled(properties);
 
     this.submittedApplyIndex = new RaftLogIndex("submittedApplyIndex", lastAppliedIndex);
     this.completedApplyIndex = new RaftLogIndex("completedApplyIndex", lastAppliedIndex);
@@ -153,8 +156,8 @@ class StateMachineUpdater implements Runnable {
   }
 
   /**
-   * Stop the updater thread after all the committed transactions
-   * have been applied to the state machine.
+   * Drain committed transactions before stopping. If a flush is blocking application,
+   * leave that suffix for recovery since a failed flush may have initiated shutdown.
    */
   void stopAndJoin() throws InterruptedException {
     if (Thread.currentThread() == updater) {
@@ -183,6 +186,10 @@ class StateMachineUpdater implements Runnable {
   void reloadStateMachine() {
     state = State.RELOAD;
     notifyUpdater();
+  }
+
+  void setReplacementEnd(long lastIndex) {
+    replacementEnd = lastIndex;
   }
 
   void notifyUpdater() {
@@ -264,12 +271,35 @@ class StateMachineUpdater implements Runnable {
     state = State.RUNNING;
   }
 
-  private CompletableFuture<Void> applyLog(CompletableFuture<Void> applyLogFutures) throws RaftLogIOException {
+  private boolean canApply(LogEntryProto entry) {
+    if (!commitBeforeFlush) {
+      return true;
+    }
+    final long flushed = raftLog.getFlushIndex();
+    if (entry.getIndex() <= flushed) {
+      return true;
+    }
+    final StateMachineLogEntryProto sm = entry.getStateMachineLogEntry();
+    return flushed >= replacementEnd && !entry.hasConfigurationEntry()
+        && !sm.hasStateMachineEntry() && sm.getType() != StateMachineLogEntryProto.Type.DATASTREAM;
+  }
+
+  private CompletableFuture<Void> applyLog(CompletableFuture<Void> applyLogFutures)
+      throws RaftLogIOException, InterruptedException {
     final long committed = raftLog.getLastCommittedIndex();
     for(long applied; (applied = submittedApplyIndex.get()) < committed && state == State.RUNNING && !shouldStop(); ) {
       final long nextIndex = applied + 1;
       final LogEntryProto next = raftLog.get(nextIndex);
       if (next != null) {
+        if (!canApply(next)) {
+          if (stopIndex.get() != null) {
+            // A failed flush may itself have initiated shutdown. Leave the blocked suffix for recovery.
+            stopIndex.set(applied);
+          } else {
+            awaitForSignal.await(100, TimeUnit.MILLISECONDS);
+          }
+          break;
+        }
         if (LOG.isTraceEnabled()) {
           LOG.trace("{}: applying nextIndex={}, nextLog={}", this, nextIndex, LogProtoUtils.toLogEntryString(next));
         } else {
@@ -299,6 +329,13 @@ class StateMachineUpdater implements Runnable {
   }
 
   private void takeSnapshot(CompletableFuture<?> applyLogFutures) throws ExecutionException, InterruptedException {
+    // Hold the submitted prefix fixed so continuous writes cannot starve a requested snapshot.
+    while (commitBeforeFlush && submittedApplyIndex.get() > raftLog.getFlushIndex()) {
+      if (state != State.RUNNING || stopIndex.get() != null) {
+        return;
+      }
+      awaitForSignal.await(100, TimeUnit.MILLISECONDS);
+    }
     final long i;
     applyLogFutures.get();
     try {
@@ -330,7 +367,7 @@ class StateMachineUpdater implements Runnable {
         purgeIndex = i;
       } else {
         final LongStream commitIndexStream = server.getCommitInfos().stream().mapToLong(
-            CommitInfoProto::getCommitIndex);
+            ProtoUtils::getCommittedAndPersistedIndex);
         purgeIndex = LongStream.concat(LongStream.of(i), commitIndexStream).min().orElse(i);
       }
       raftLog.purge(purgeIndex);

@@ -37,14 +37,16 @@ import org.apache.ratis.server.raftlog.LogProtoUtils;
 import org.apache.ratis.server.storage.RaftStorage;
 import org.apache.ratis.statemachine.impl.BaseStateMachine;
 import org.apache.ratis.util.CodeInjectionForTesting;
-import org.apache.ratis.util.FileUtils;
+import org.apache.ratis.util.JavaUtils;
 import org.apache.ratis.util.TimeDuration;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.io.File;
@@ -83,15 +85,14 @@ public class TestStaleAppendEntriesReply extends BaseTest {
   }
 
   /** RATIS-2644: a higher-term vote during an append must prevent a stale SUCCESS reply. */
-  @Test
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
   @Timeout(60)
-  public void appendEntriesRepliesNotLeaderAfterHigherTermVote() throws Exception {
+  public void appendEntriesRepliesNotLeaderAfterHigherTermVote(boolean enabled, @TempDir File storageVolume)
+      throws Exception {
     final RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(),
         Arrays.asList(peer(LEADER), peer(FOLLOWER), peer(CANDIDATE)));
-    final File storageVolume = new File(getTestDir(), "storage");
-    FileUtils.deleteFully(storageVolume);
-
-    try (RaftServerImpl follower = newServer(group, storageVolume)) {
+    try (RaftServerImpl follower = newServer(group, storageVolume, new BaseStateMachine(), enabled, true)) {
       follower.start();
       final long oldTerm = 1L;
       // Move the follower to term 1 under LEADER and confirm a normal append succeeds.
@@ -124,6 +125,98 @@ public class TestStaleAppendEntriesReply extends BaseTest {
           "expected NOT_LEADER after the term advanced, got: " + reply.getResult());
       Assertions.assertEquals(oldTerm + 1, reply.getTerm(),
           "the reply must carry the follower's current term so the old leader steps down");
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true,true,false", "true,false,false", "false,true,false", "true,true,true", "false,false,true"})
+  @Timeout(30)
+  public void testCommitWhileAppendPending(boolean enabled, boolean compose, boolean sendCommit, @TempDir File storage)
+      throws Exception {
+    final RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), peer(LEADER), peer(FOLLOWER));
+    final CompletableFuture<Void> flush = new CompletableFuture<>();
+    final CompletableFuture<Void> flushing = new CompletableFuture<>();
+    final BaseStateMachine sm = new BaseStateMachine() {
+      @Override
+      public CompletableFuture<Void> flush(long index) {
+        if (index == 0) {
+          return CompletableFuture.completedFuture(null);
+        }
+        flushing.complete(null);
+        return flush;
+      }
+    };
+    try (RaftServerImpl follower = newServer(group, storage, sm, enabled, compose)) {
+      follower.start();
+      follower.appendEntries(appendEntries(group, 1, 0, 0));
+      final TermIndex entry = TermIndex.valueOf(1, 1);
+      final AppendEntriesRequestProto append = appendEntries(group, 1, 1, 1, TermIndex.valueOf(1, 0))
+          .toBuilder().setLeaderCommit(sendCommit ? 1 : 0).build();
+      final CompletableFuture<AppendEntriesReplyProto> reply = follower.appendEntriesAsync(append);
+      final AppendEntriesRequestProto.Builder heartbeat = append.toBuilder().clearEntries().clearPreviousLog();
+      try {
+        flushing.get(5, TimeUnit.SECONDS);
+        // A heartbeat can overtake a pending request on the other gRPC channel.
+        final long expected = enabled && sendCommit ? 1 : 0;
+        final AppendEntriesReplyProto missing = follower.appendEntries(heartbeat.setLeaderCommit(2).build());
+        Assertions.assertEquals(expected, missing.getFollowerCommit());
+        final AppendEntriesReplyProto early = follower.appendEntries(heartbeat.setLeaderCommit(1).build());
+        Assertions.assertEquals(enabled ? 1 : 0, early.getFollowerCommit());
+        Assertions.assertEquals(-1, early.getMatchIndex());
+        Assertions.assertEquals(-1, follower.appendEntries(heartbeat.setPreviousLog(entry.toProto()).build())
+            .getMatchIndex());
+        Assertions.assertFalse(reply.isDone());
+        if (enabled) {
+          JavaUtils.attempt(() -> Assertions.assertEquals(1,
+              follower.getInfo().getLastAppliedIndex()), 50, TimeDuration.valueOf(50, TimeUnit.MILLISECONDS),
+              "apply before flush", LOG);
+        }
+      } finally {
+        flush.complete(null);
+      }
+      Assertions.assertEquals(1, reply.get(5, TimeUnit.SECONDS).getMatchIndex());
+      final AppendEntriesReplyProto after = follower.appendEntries(heartbeat.build());
+      Assertions.assertEquals(1, after.getFollowerCommit());
+      Assertions.assertEquals(1, after.getMatchIndex());
+    }
+  }
+
+  @Test
+  @Timeout(30)
+  public void testReplacingOldTermWaitsForFlush(@TempDir File storage) throws Exception {
+    final RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), peer(LEADER), peer(FOLLOWER));
+    final CompletableFuture<Void> truncate = new CompletableFuture<>();
+    final BaseStateMachine sm = new BaseStateMachine() {
+      @Override
+      public CompletableFuture<Void> truncate(long index) {
+        return truncate;
+      }
+    };
+    try (RaftServerImpl follower = newServer(group, storage, sm, true, true)) {
+      follower.start();
+      final TermIndex previous = TermIndex.valueOf(1, 0);
+      follower.appendEntries(appendEntries(group, 1, 0, 0));
+      follower.appendEntries(appendEntries(group, 1, 1, 1, previous));
+      JavaUtils.attempt(() -> Assertions.assertEquals(0, follower.getInfo().getLastAppliedIndex()),
+          100, TimeDuration.valueOf(50, TimeUnit.MILLISECONDS), "apply original prefix", LOG);
+      final AppendEntriesRequestProto replacement = appendEntries(group, 2, 2, 1, previous)
+          .toBuilder().setLeaderCommit(1).build();
+      // The old entry at the advertised index is durable but belongs to another term.
+      final AppendEntriesRequestProto heartbeat = replacement.toBuilder().clearPreviousLog().clearEntries().build();
+      Assertions.assertEquals(0, follower.appendEntries(heartbeat).getFollowerCommit());
+      final CompletableFuture<AppendEntriesReplyProto> reply = follower.appendEntriesAsync(replacement);
+      try {
+        JavaUtils.attempt(() -> Assertions.assertEquals(1, follower.getRaftLog().getLastCommittedIndex()),
+            100, TimeDuration.valueOf(50, TimeUnit.MILLISECONDS), "commit replacement", LOG);
+        Assertions.assertEquals(0, follower.getRaftLog().getFlushIndex());
+        Assertions.assertEquals(0, follower.getInfo().getLastAppliedIndex());
+        Assertions.assertFalse(reply.isDone());
+      } finally {
+        truncate.complete(null);
+      }
+      Assertions.assertEquals(1, reply.get(5, TimeUnit.SECONDS).getMatchIndex());
+      JavaUtils.attempt(() -> Assertions.assertEquals(1, follower.getInfo().getLastAppliedIndex()),
+          100, TimeDuration.valueOf(50, TimeUnit.MILLISECONDS), "apply replacement", LOG);
     }
   }
 
@@ -164,7 +257,14 @@ public class TestStaleAppendEntriesReply extends BaseTest {
   }
 
   private static RaftServerImpl newServer(RaftGroup group, File storageVolume) throws IOException {
+    return newServer(group, storageVolume, new BaseStateMachine(), false, true);
+  }
+
+  private static RaftServerImpl newServer(RaftGroup group, File storageVolume, BaseStateMachine sm,
+      boolean enabled, boolean compose) throws IOException {
     final RaftProperties properties = new RaftProperties();
+    RaftServerConfigKeys.Log.setCommitBeforeFlushEnabled(properties, enabled);
+    RaftServerConfigKeys.Log.setAppendEntriesComposeEnabled(properties, compose);
     RaftServerConfigKeys.setStorageDir(properties, Collections.singletonList(storageVolume));
     RaftServerConfigKeys.Rpc.setTimeoutMin(properties, TimeDuration.valueOf(60, TimeUnit.SECONDS));
     RaftServerConfigKeys.Rpc.setTimeoutMax(properties, TimeDuration.valueOf(61, TimeUnit.SECONDS));
@@ -177,7 +277,7 @@ public class TestStaleAppendEntriesReply extends BaseTest {
     Mockito.when(proxy.getProperties()).thenReturn(properties);
     Mockito.when(proxy.getThreadGroup()).thenReturn(new ThreadGroup("stale-append-reply"));
     Mockito.when(proxy.getServerRpc()).thenReturn(Mockito.mock(RaftServerRpc.class));
-    return new RaftServerImpl(group, new BaseStateMachine(), proxy, RaftStorage.StartupOption.FORMAT);
+    return new RaftServerImpl(group, sm, proxy, RaftStorage.StartupOption.FORMAT);
   }
 
   private static AppendEntriesRequestProto appendEntries(RaftGroup group, long term, long callId, long index) {

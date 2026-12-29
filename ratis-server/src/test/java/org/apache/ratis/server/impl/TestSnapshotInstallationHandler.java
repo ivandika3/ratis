@@ -43,6 +43,7 @@ import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -121,9 +122,22 @@ class TestSnapshotInstallationHandler {
       final Object op = snapshotChunk ? Op.INSTALL_SNAPSHOT : UpdateType.INSTALL_SNAPSHOT_NOTIFICATION;
       recognizeLeader(leader, leaderTerm, op);
       when(log.getLastCommittedIndex()).thenReturn(10L);
+      when(log.getFlushIndex()).thenReturn(10L);
       when(log.getSnapshotIndex()).thenReturn(10L);
     }
     assertReply(handler, request, result);
+  }
+
+  @Test
+  void testSnapshotCannotAcknowledgeAnUnflushedCommit() throws Exception {
+    final SnapshotInstallationHandler handler = newHandler(true);
+    recognizeLeader(leader, 1, Op.INSTALL_SNAPSHOT);
+    when(log.getLastCommittedIndex()).thenReturn(10L);
+    when(log.getFlushIndex()).thenReturn(9L);
+    final InstallSnapshotRequestProto request = newSnapshotChunk(leader, 1, 1, "snapshot", 0);
+    assertThrows(IOException.class, () -> handler.installSnapshot(request));
+    when(log.getFlushIndex()).thenReturn(10L);
+    assertReply(handler, request, InstallSnapshotResult.ALREADY_INSTALLED);
   }
 
   @ParameterizedTest

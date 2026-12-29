@@ -483,10 +483,16 @@ public final class SegmentedRaftLog extends RaftLogBase {
         final LogEntryProto entry = entries.get(i);
         futures.add(appendEntry(entry, server.getTransactionContext(entry, true)));
       }
+      // A retry may find all entries in the cache while the original append is still pending.
+      if (futures.isEmpty()) {
+        final long last = entries.get(entries.size() - 1).getIndex();
+        if (last > getFlushIndex()) {
+          futures.add(fileLogWorker.getPendingWrite(last));
+        }
+      }
       return futures;
     }
   }
-
 
   @Override
   public long getFlushIndex() {
@@ -505,28 +511,17 @@ public final class SegmentedRaftLog extends RaftLogBase {
 
   @Override
   public CompletableFuture<Long> onSnapshotInstalled(long lastSnapshotIndex) {
-    updateSnapshotIndex(lastSnapshotIndex);
-    fileLogWorker.syncWithSnapshot(lastSnapshotIndex);
-    // TODO purge normal/tmp/corrupt snapshot files
-    // if the last index in snapshot is larger than the index of the last
-    // log entry, we should delete all the log entries and their cache to avoid
-    // gaps between log segments.
-
-    // Close open log segment if entries are already included in snapshot
-    LogSegment openSegment = cache.getOpenSegment();
-    if (openSegment != null && openSegment.hasEntries()) {
-      if (LOG.isDebugEnabled()) {
-        LOG.debug("syncWithSnapshot : Found open segment {}, with end index {},"
-                + " snapshotIndex {}", openSegment, openSegment.getEndIndex(),
-            lastSnapshotIndex);
-      }
-      if (openSegment.getEndIndex() <= lastSnapshotIndex) {
+    try (AutoCloseableLock writeLock = writeLock()) {
+      updateSnapshotIndex(lastSnapshotIndex);
+      fileLogWorker.syncWithSnapshot(lastSnapshotIndex);
+      final LogSegment openSegment = cache.getOpenSegment();
+      if (openSegment != null && openSegment.hasEntries() && openSegment.getEndIndex() <= lastSnapshotIndex) {
         fileLogWorker.closeLogSegment(openSegment);
         cache.rollOpenSegment(false);
         cacheEviction.signal();
       }
+      return purgeImpl(lastSnapshotIndex).whenComplete((purged, e) -> updatePurgeIndex(purged));
     }
-    return purgeImpl(lastSnapshotIndex).whenComplete((purged, e) -> updatePurgeIndex(purged));
   }
 
   @Override

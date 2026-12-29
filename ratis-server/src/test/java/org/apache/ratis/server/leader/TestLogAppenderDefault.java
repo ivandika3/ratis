@@ -100,7 +100,7 @@ class TestLogAppenderDefault {
     final LeaderState leaderState = mock(LeaderState.class);
     final TestFollowerInfo follower = new TestFollowerInfo(8, 4);
     final LogAppenderDefault appender = newLogAppender(leaderState, follower);
-    final AppendEntriesReplyProto reply = newSuccessReply(20);
+    final AppendEntriesReplyProto reply = newSuccessReply(20).toBuilder().setMatchIndex(9).build();
 
     appender.handleReply(reply, RaftLog.INVALID_LOG_INDEX, 9, true);
 
@@ -109,6 +109,22 @@ class TestLogAppenderDefault {
     Assertions.assertEquals(1, follower.successfulMatchIndexUpdates.get());
     Assertions.assertEquals(1, follower.nextIndexIncreases.get());
     verify(leaderState).onFollowerSuccessAppendEntries(follower);
+    verify(leaderState).onAppendEntriesReply(appender, reply);
+    verifyNoMoreInteractions(leaderState);
+  }
+
+  @Test
+  void heartbeatSuccessWithUnflushedPreviousLogDoesNotAdvance() {
+    final LeaderState leaderState = mock(LeaderState.class);
+    final TestFollowerInfo follower = new TestFollowerInfo(8, 4);
+    final LogAppenderDefault appender = newLogAppender(leaderState, follower);
+    final AppendEntriesReplyProto reply = newSuccessReply(20).toBuilder()
+        .setMatchIndex(RaftLog.INVALID_LOG_INDEX).build();
+
+    appender.handleReply(reply, RaftLog.INVALID_LOG_INDEX, 9, true);
+
+    Assertions.assertEquals(4, follower.getMatchIndex());
+    Assertions.assertEquals(8, follower.getNextIndex());
     verify(leaderState).onAppendEntriesReply(appender, reply);
     verifyNoMoreInteractions(leaderState);
   }

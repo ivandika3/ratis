@@ -371,6 +371,7 @@ class LeaderStateImpl implements LeaderState {
   private final Object followerMetricsLock = new Object();
   private final LogAppenderMetrics logAppenderMetrics;
   private final long followerMaxGapThreshold;
+  private final boolean commitBeforeFlush;
   private final PendingStepDown pendingStepDown;
   private final LeaderTracer leaderTracer;
 
@@ -406,6 +407,7 @@ class LeaderStateImpl implements LeaderState {
     this.readIndexHeartbeats = new ReadIndexHeartbeats();
     this.lease = new LeaderLease(properties);
     this.logMetadataEnabled = RaftServerConfigKeys.Log.logMetadataEnabled(properties);
+    this.commitBeforeFlush = RaftServerConfigKeys.Log.commitBeforeFlushEnabled(properties);
     long maxPendingRequests = RaftServerConfigKeys.Write.elementLimit(properties);
     double followerGapRatioMax = RaftServerConfigKeys.Write.followerGapRatioMax(properties);
     leaderTracer = new LeaderTracer();
@@ -636,15 +638,22 @@ class LeaderStateImpl implements LeaderState {
   }
 
   private void commitIndexChanged() {
-    getMajorityMin(FollowerInfo::getCommitIndex, raftLog::getLastCommittedIndex).ifPresent(m -> {
-      // Normally, leader commit index is always ahead of followers.
-      // However, after a leader change, the new leader commit index may
-      // be behind some followers in the beginning.
-      watchRequests.update(ReplicationLevel.ALL_COMMITTED, m.min);
-      watchRequests.update(ReplicationLevel.MAJORITY_COMMITTED, m.majority);
-      watchRequests.update(ReplicationLevel.MAJORITY, m.max);
-    });
+    updateCommittedWatches();
     notifySenders();
+  }
+
+  private void updateCommittedWatches() {
+    // A newly elected leader may be behind its followers. All levels require commitment at the leader.
+    final long committed = raftLog.getLastCommittedIndex();
+    watchRequests.update(ReplicationLevel.MAJORITY, committed);
+    // Count only peers that have both committed and persisted the entry.
+    getMajorityMin(f -> Math.min(f.getCommitIndex(), f.getMatchIndex()),
+        () -> Math.min(committed, raftLog.getFlushIndex())).ifPresent(m -> {
+          final long all = Math.min(committed, m.min);
+          watchRequests.update(ReplicationLevel.ALL, all);
+          watchRequests.update(ReplicationLevel.MAJORITY_COMMITTED, Math.min(committed, m.majority));
+          watchRequests.update(ReplicationLevel.ALL_COMMITTED, all);
+        });
   }
 
   private void applyOldNewConf(ConfigurationStagingState stage) {
@@ -668,7 +677,7 @@ class LeaderStateImpl implements LeaderState {
   void updateFollowerCommitInfos(CommitInfoCache cache, List<CommitInfoProto> protos) {
     for (LogAppender sender : senders) {
       FollowerInfo info = sender.getFollower();
-      protos.add(cache.update(info.getPeer(), info.getCommitIndex()));
+      protos.add(cache.update(info.getPeer(), info.getCommitIndex(), info.getMatchIndex()));
     }
   }
 
@@ -678,8 +687,11 @@ class LeaderStateImpl implements LeaderState {
     final boolean initializing = !isCaughtUp(follower);
     final RaftPeerId targetId = follower.getId();
     final SpanContextProto tracing = leaderTracer.traceAppendEntries(entries);
+    // A heartbeat can overtake a data request. The follower verifies the entry's term before using this index.
+    final long leaderCommit = commitBeforeFlush && previous == null && entries.isEmpty() ? readIndexSupplier.get()
+        : ServerImplUtils.effectiveCommitIndex(readIndexSupplier.get(), previous, entries.size());
     return ServerProtoUtils.toAppendEntriesRequestProto(server.getMemberId(), targetId, getCurrentTerm(), entries,
-        ServerImplUtils.effectiveCommitIndex(readIndexSupplier.get(), previous, entries.size()),
+        leaderCommit,
         initializing, previous, server.getCommitInfos(), callId, tracing);
   }
 
@@ -936,29 +948,22 @@ class LeaderStateImpl implements LeaderState {
     eventQueue.submit(updateCommitEvent);
   }
 
-  static class MinMajorityMax {
+  static class MinMajority {
     private final long min;
     private final long majority;
-    private final long max;
 
-    MinMajorityMax(long min, long majority, long max) {
+    MinMajority(long min, long majority) {
       this.min = min;
       this.majority = majority;
-      this.max = max;
     }
 
-    MinMajorityMax combine(MinMajorityMax that) {
-      return new MinMajorityMax(
+    MinMajority combine(MinMajority that) {
+      return new MinMajority(
           Math.min(this.min, that.min),
-          Math.min(this.majority, that.majority),
-          Math.min(this.max, that.max));
+          Math.min(this.majority, that.majority));
     }
 
-    static MinMajorityMax valueOf(long[] sorted) {
-      return new MinMajorityMax(sorted[0], getMajority(sorted), getMax(sorted));
-    }
-
-    static MinMajorityMax valueOf(long[] sorted, long gapThreshold) {
+    static MinMajority valueOf(long[] sorted, long gapThreshold) {
       long majority = getMajority(sorted);
       long min = sorted[0];
       if (gapThreshold != -1 && (majority - min) > gapThreshold) {
@@ -966,15 +971,11 @@ class LeaderStateImpl implements LeaderState {
         // set the majority to min, which will skip one round of lastCommittedIndex update in updateCommit().
         majority = min;
       }
-      return new MinMajorityMax(min, majority, getMax(sorted));
+      return new MinMajority(min, majority);
     }
 
     static long getMajority(long[] sorted) {
       return sorted[(sorted.length - 1) / 2];
-    }
-
-    static long getMax(long[] sorted) {
-      return sorted[sorted.length - 1];
     }
   }
 
@@ -984,11 +985,11 @@ class LeaderStateImpl implements LeaderState {
     .ifPresent(m -> updateCommit(m.majority, m.min));
   }
 
-  private Optional<MinMajorityMax> getMajorityMin(ToLongFunction<FollowerInfo> followerIndex, LongSupplier logIndex) {
+  private Optional<MinMajority> getMajorityMin(ToLongFunction<FollowerInfo> followerIndex, LongSupplier logIndex) {
     return getMajorityMin(followerIndex, logIndex, -1);
   }
 
-  private Optional<MinMajorityMax> getMajorityMin(ToLongFunction<FollowerInfo> followerIndex,
+  private Optional<MinMajority> getMajorityMin(ToLongFunction<FollowerInfo> followerIndex,
       LongSupplier logIndex, long gapThreshold) {
     final RaftPeerId selfId = server.getId();
     final RaftConfigurationImpl conf = server.getRaftConf();
@@ -1001,7 +1002,7 @@ class LeaderStateImpl implements LeaderState {
     }
 
     final long[] indicesInNewConf = getSorted(followers, includeSelf, followerIndex, logIndex);
-    final MinMajorityMax newConf = MinMajorityMax.valueOf(indicesInNewConf, gapThreshold);
+    final MinMajority newConf = MinMajority.valueOf(indicesInNewConf, gapThreshold);
 
     if (!conf.isTransitional()) {
       return Optional.of(newConf);
@@ -1013,7 +1014,7 @@ class LeaderStateImpl implements LeaderState {
       }
 
       final long[] indicesInOldConf = getSorted(oldFollowers, includeSelfInOldConf, followerIndex, logIndex);
-      final MinMajorityMax oldConf = MinMajorityMax.valueOf(indicesInOldConf, gapThreshold);
+      final MinMajority oldConf = MinMajority.valueOf(indicesInOldConf, gapThreshold);
       return Optional.of(newConf.combine(oldConf));
     }
   }
@@ -1048,16 +1049,34 @@ class LeaderStateImpl implements LeaderState {
   }
 
   private void updateCommit(long majority, long min) {
+    final long flushed = raftLog.getFlushIndex();
+    if (commitBeforeFlush) {
+      pendingRequests.releaseFlushed(flushed);
+    }
     final long oldLastCommitted = raftLog.getLastCommittedIndex();
     if (majority > oldLastCommitted) {
       // Get the headers before updating commit index since the log can be purged after a snapshot
       final LogEntryHeader[] entriesToCommit = raftLog.getEntries(oldLastCommitted + 1, majority + 1);
 
+      // Committing a configuration can start the next phase of joint consensus or shut down this leader.
+      if (commitBeforeFlush && majority > flushed) {
+        for (LogEntryHeader entry : entriesToCommit) {
+          if (entry.getIndex() > flushed && entry.getLogEntryBodyCase() == LogEntryBodyCase.CONFIGURATIONENTRY) {
+            majority = entry.getIndex() - 1;
+            break;
+          }
+        }
+      }
       if (server.getState().updateCommitIndex(majority, currentTerm, true)) {
         updateCommit(entriesToCommit);
       }
     }
-    watchRequests.update(ReplicationLevel.ALL, min);
+    // A flush or match acknowledgment can arrive after commitment, even on an idle group.
+    final long committed = raftLog.getLastCommittedIndex();
+    watchRequests.update(ReplicationLevel.ALL, Math.min(min, committed));
+    if (committed == oldLastCommitted) {
+      updateCommittedWatches();
+    }
   }
 
   private void logMetadata(long commitIndex) {
@@ -1286,7 +1305,7 @@ class LeaderStateImpl implements LeaderState {
   }
 
   void replyPendingRequest(TermIndex termIndex, RaftClientReply reply, RetryCacheImpl.CacheEntry cacheEntry) {
-    final PendingRequest pending = pendingRequests.remove(termIndex);
+    final PendingRequest pending = pendingRequests.remove(termIndex, raftLog);
     leaderTracer.removePendingRequest(pending);
 
     final Runnable replyMethod = () -> {

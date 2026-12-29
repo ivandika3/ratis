@@ -17,16 +17,39 @@
  */
 package org.apache.ratis.server.impl;
 
+import org.apache.ratis.proto.RaftProtos.CommitInfoProto;
 import org.apache.ratis.proto.RaftProtos.StartLeaderElectionRequestProto;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftGroupMemberId;
+import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.server.protocol.TermIndex;
+import org.apache.ratis.util.ProtoUtils;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 public class TestServerProtoUtils {
+  @Test
+  public void testCommitInfoKeepsCommitAndPersistenceTogether() {
+    final RaftPeer peer = RaftPeer.newBuilder().setId("s0").build();
+    final CommitInfoProto legacy = ProtoUtils.toCommitInfoProto(peer, 9);
+    assertEquals(9, ProtoUtils.getCommittedAndPersistedIndex(legacy));
+
+    final CommitInfoCache cache = new CommitInfoCache();
+    final CommitInfoProto old = cache.update(peer, 9, 12);
+    assertEquals(9, ProtoUtils.getCommittedAndPersistedIndex(old));
+    // A new leader replaced the suffix after index 9. Its entry 10 has yet to flush.
+    final CommitInfoProto replacement = cache.update(peer, 10, 9);
+    cache.update(old);
+    assertEquals(replacement, cache.get(peer.getId()).get());
+    assertEquals(9, ProtoUtils.getCommittedAndPersistedIndex(replacement));
+    cache.update(peer, 10, 10);
+    cache.update(replacement);
+    assertEquals(10, ProtoUtils.getCommittedAndPersistedIndex(cache.get(peer.getId()).get()));
+  }
+
   @Test
   public void testStartLeaderElectionRequestCallIds() {
     final RaftGroupMemberId leader = RaftGroupMemberId.valueOf(RaftPeerId.valueOf("s0"), RaftGroupId.randomId());

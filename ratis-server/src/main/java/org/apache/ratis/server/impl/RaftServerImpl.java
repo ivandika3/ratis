@@ -107,7 +107,6 @@ import org.apache.ratis.util.LifeCycle;
 import org.apache.ratis.util.LifeCycle.State;
 import org.apache.ratis.util.MemoizedSupplier;
 import org.apache.ratis.util.Preconditions;
-import org.apache.ratis.util.ProtoUtils;
 import org.apache.ratis.util.TimeDuration;
 import org.apache.ratis.util.function.CheckedSupplier;
 
@@ -218,6 +217,7 @@ class RaftServerImpl implements RaftServer.Division,
   private final DivisionProperties divisionProperties;
   private final TimeDuration leaderStepDownWaitTime;
   private final boolean memberMajorityAddEnabled;
+  private final boolean commitBeforeFlush;
   private final TimeDuration sleepDeviationThreshold;
   private final TimeDuration executorShutdownWait;
 
@@ -263,6 +263,7 @@ class RaftServerImpl implements RaftServer.Division,
     final RaftProperties properties = proxy.getProperties();
     this.divisionProperties = new DivisionPropertiesImpl(properties);
     this.leaderStepDownWaitTime = RaftServerConfigKeys.LeaderElection.leaderStepDownWaitTime(properties);
+    this.commitBeforeFlush = RaftServerConfigKeys.Log.commitBeforeFlushEnabled(properties);
     this.memberMajorityAddEnabled = RaftServerConfigKeys.LeaderElection.memberMajorityAdd(properties);
     this.sleepDeviationThreshold = RaftServerConfigKeys.sleepDeviationThreshold(properties);
     this.executorShutdownWait = RaftServerConfigKeys.executorShutdownWait(properties);
@@ -308,7 +309,7 @@ class RaftServerImpl implements RaftServer.Division,
   }
 
   private long getCommitIndex(RaftPeerId id) {
-    return commitInfoCache.get(id).orElse(0L);
+    return commitInfoCache.get(id).map(CommitInfoProto::getCommitIndex).orElse(0L);
   }
 
   @Override
@@ -709,8 +710,7 @@ class RaftServerImpl implements RaftServer.Division,
   public Collection<CommitInfoProto> getCommitInfos() {
     final List<CommitInfoProto> infos = new ArrayList<>();
     // add the commit info of this server
-    final long commitIndex = updateCommitInfoCache();
-    infos.add(ProtoUtils.toCommitInfoProto(getPeer(), commitIndex));
+    infos.add(updateCommitInfoCache());
 
     // add the commit infos of other servers
     if (getInfo().isLeader()) {
@@ -722,9 +722,7 @@ class RaftServerImpl implements RaftServer.Division,
               raftConf.getAllPeers(RaftPeerRole.FOLLOWER).stream(),
               raftConf.getAllPeers(RaftPeerRole.LISTENER).stream())
           .filter(peer -> !peer.getId().equals(getId()))
-          .map(peer -> commitInfoCache.get(peer.getId())
-              .map(index -> ProtoUtils.toCommitInfoProto(peer, index))
-              .orElse(null))
+          .map(peer -> commitInfoCache.get(peer.getId()).orElse(null))
           .filter(Objects::nonNull)
           .forEach(infos::add);
     }
@@ -1527,12 +1525,14 @@ class RaftServerImpl implements RaftServer.Division,
     }
   }
 
-  long updateCommitInfoCache() {
-    return commitInfoCache.update(getId(), state.getLog().getLastCommittedIndex());
+  CommitInfoProto updateCommitInfoCache() {
+    final RaftLog log = state.getLog();
+    return commitInfoCache.update(getPeer(), log.getLastCommittedIndex(), log.getFlushIndex());
   }
 
   void updateCommitInfoCache(List<CommitInfoProto> commitInfos) {
-    commitInfos.forEach(commitInfoCache::update);
+    commitInfos.stream().filter(i -> !getId().toByteString().equals(i.getServer().getId()))
+        .forEach(commitInfoCache::update);
   }
 
   void startFollowerState(boolean isFollowerInitializing) {
@@ -1605,6 +1605,9 @@ class RaftServerImpl implements RaftServer.Division,
 
   void submitUpdateCommitEvent() {
     role.getLeaderState().ifPresent(LeaderStateImpl::submitUpdateCommitEvent);
+    if (commitBeforeFlush) {
+      state.notifyStateMachineUpdater();
+    }
   }
 
   /**

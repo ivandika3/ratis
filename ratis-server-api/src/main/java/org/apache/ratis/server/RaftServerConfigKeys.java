@@ -576,6 +576,17 @@ public interface RaftServerConfigKeys {
       setInt(properties::setInt, FORCE_SYNC_NUM_KEY, forceSyncNum);
     }
 
+    /** Allow commit and application before local flush when a quorum has persisted the entry. */
+    String COMMIT_BEFORE_FLUSH_ENABLED_KEY = PREFIX + ".commit-before-flush.enabled";
+    boolean COMMIT_BEFORE_FLUSH_ENABLED_DEFAULT = false;
+    static boolean commitBeforeFlushEnabled(RaftProperties properties) {
+      return getBoolean(properties::getBoolean, COMMIT_BEFORE_FLUSH_ENABLED_KEY,
+          COMMIT_BEFORE_FLUSH_ENABLED_DEFAULT, getDefaultLog());
+    }
+    static void setCommitBeforeFlushEnabled(RaftProperties properties, boolean enabled) {
+      setBoolean(properties::setBoolean, COMMIT_BEFORE_FLUSH_ENABLED_KEY, enabled);
+    }
+
     /** Unsafe-flush allow increasing flush index without waiting the actual flush to complete. */
     String UNSAFE_FLUSH_ENABLED_KEY = PREFIX + ".unsafe-flush.enabled";
     boolean UNSAFE_FLUSH_ENABLED_DEFAULT = false;

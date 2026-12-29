@@ -17,48 +17,41 @@
  */
 package org.apache.ratis.server.impl;
 
+import org.apache.ratis.proto.RaftProtos.CommitInfoProto;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
-import org.apache.ratis.proto.RaftProtos.CommitInfoProto;
 import org.apache.ratis.util.JavaUtils;
 import org.apache.ratis.util.ProtoUtils;
 
-import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 /** Caching the commit information. */
 class CommitInfoCache {
-  private final ConcurrentMap<RaftPeerId, Long> map = new ConcurrentHashMap<>();
+  private final ConcurrentMap<RaftPeerId, CommitInfoProto> map = new ConcurrentHashMap<>();
 
-  Optional<Long> get(RaftPeerId id) {
+  Optional<CommitInfoProto> get(RaftPeerId id) {
     return Optional.ofNullable(map.get(id));
   }
 
-  CommitInfoProto update(RaftPeer peer, long newCommitIndex) {
-    Objects.requireNonNull(peer, "peer == null");
-    final long updated = update(peer.getId(), newCommitIndex);
-    return ProtoUtils.toCommitInfoProto(peer, updated);
+  CommitInfoProto update(RaftPeer peer, long commitIndex, long persistedIndex) {
+    final CommitInfoProto info = CommitInfoProto.newBuilder().setServer(peer.getRaftPeerProto())
+        .setCommitIndex(commitIndex).setPersistedIndex(persistedIndex).build();
+    map.merge(peer.getId(), info, CommitInfoCache::latest);
+    return info;
   }
 
-  long update(RaftPeerId peerId, long newCommitIndex) {
-    Objects.requireNonNull(peerId, "peerId == null");
-    return map.compute(peerId, (id, oldCommitIndex) -> {
-      if (oldCommitIndex != null) {
-        // get around BX_UNBOXING_IMMEDIATELY_REBOXED
-        final long old = oldCommitIndex;
-        if (old >= newCommitIndex) {
-          return old;
-        }
-      }
-      return newCommitIndex;
-    });
+  void update(CommitInfoProto info) {
+    map.merge(RaftPeerId.valueOf(info.getServer().getId()), info, CommitInfoCache::latest);
   }
 
-  void update(CommitInfoProto newInfo) {
-    final RaftPeerId id = RaftPeerId.valueOf(newInfo.getServer().getId());
-    update(id, newInfo.getCommitIndex());
+  private static CommitInfoProto latest(CommitInfoProto old, CommitInfoProto info) {
+    // Keep a single observation. An uncommitted suffix can be replaced, so independent maxima are unsafe.
+    if (info.getCommitIndex() != old.getCommitIndex()) {
+      return info.getCommitIndex() > old.getCommitIndex() ? info : old;
+    }
+    return ProtoUtils.getCommittedAndPersistedIndex(old) > ProtoUtils.getCommittedAndPersistedIndex(info) ? old : info;
   }
 
   @Override

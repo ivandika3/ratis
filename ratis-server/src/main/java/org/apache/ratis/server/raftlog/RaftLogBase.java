@@ -64,6 +64,7 @@ public abstract class RaftLogBase implements RaftLog {
   private final RaftLogIndex snapshotIndex;
   private final RaftLogIndex purgeIndex;
   private final int purgeGap;
+  private final boolean commitBeforeFlush;
 
   private final RaftGroupMemberId memberId;
   private final int maxBufferSize;
@@ -88,6 +89,12 @@ public abstract class RaftLogBase implements RaftLog {
     this.snapshotIndex = new RaftLogIndex("snapshotIndex", index);
     this.purgeIndex = new RaftLogIndex("purgeIndex", LEAST_VALID_LOG_INDEX - 1);
     this.purgeGap = RaftServerConfigKeys.Log.purgeGap(properties);
+    this.commitBeforeFlush = RaftServerConfigKeys.Log.commitBeforeFlushEnabled(properties);
+    if (commitBeforeFlush && RaftServerConfigKeys.Log.unsafeFlushEnabled(properties)) {
+      throw new IllegalArgumentException("Cannot enable both "
+          + RaftServerConfigKeys.Log.COMMIT_BEFORE_FLUSH_ENABLED_KEY + " and "
+          + RaftServerConfigKeys.Log.UNSAFE_FLUSH_ENABLED_KEY);
+    }
     this.maxBufferSize = RaftServerConfigKeys.Log.Appender.bufferByteLimit(properties).getSizeInt();
     this.state = new OpenCloseState(getName());
     this.getSnapshotIndexFromStateMachine = getSnapshotIndexFromStateMachine;
@@ -116,7 +123,10 @@ public abstract class RaftLogBase implements RaftLog {
 
   @Override
   public boolean updateCommitIndex(long majorityIndex, long currentTerm, boolean isLeader) {
-    final long newCommitIndex = Math.min(majorityIndex, getFlushIndex());
+    if (majorityIndex <= getLastCommittedIndex()) {
+      return false;
+    }
+    final long newCommitIndex = Math.min(majorityIndex, commitBeforeFlush ? getNextIndex() - 1 : getFlushIndex());
     if (newCommitIndex <= getLastCommittedIndex()) {
       return false;
     }
